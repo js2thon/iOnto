@@ -89,6 +89,7 @@ class AutogenTable:
     description: str = ""
     primary_key: Optional[str] = None
     primary_key_columns: List[str] = field(default_factory=list)
+    primary_key_source: str = ""
     foreign_keys: List[AutogenForeignKey] = field(default_factory=list)
     source_kind: str = ""
     source_id: str = "default"
@@ -256,6 +257,7 @@ def source_metadata_to_autogen_tables(
             description=str(meta.get("description") or ""),
             primary_key=pk,
             primary_key_columns=pk_cols,
+            primary_key_source=str(meta.get("primary_key_source") or ""),
             foreign_keys=foreign_keys,
             source_kind=str(meta.get("source_kind") or ""),
             source_id=str(meta.get("source_id") or "default"),
@@ -328,7 +330,7 @@ def build_schema_from_metadata(
                 name=f"{table_name} primary key",
                 property_refs=resolved_refs,
                 identity_type=identity_type,
-                metadata={"generated_from": "metadata_primary_key" if table.primary_key_columns else "profile_inference", "columns": list(pk_cols), "source_id": table.source_id},
+                metadata={"generated_from": table.primary_key_source or ("metadata_primary_key" if table.primary_key_columns else "profile_inference"), "columns": list(pk_cols), "source_id": table.source_id},
             )
 
         schema.object_types[object_id] = ObjectType(
@@ -344,7 +346,7 @@ def build_schema_from_metadata(
                 "source_kind": table.source_kind,
                 "source_id": table.source_id,
                 "row_count": table.row_count,
-                "identity_inference": "declared" if table.primary_key_columns else "scored",
+                "identity_inference": table.primary_key_source or ("declared" if table.primary_key_columns else "scored"),
             },
         )
 
