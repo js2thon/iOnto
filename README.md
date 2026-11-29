@@ -215,3 +215,26 @@ V5.1 SQLite repository 的 API 和发布门禁见 [V5 Domain Model 文档](docs/
 
 重要边界：本阶段只生成候选与证据，不直接合并既有 TBox ObjectType，不自动改变稳定 ID，也不创建/发布 Mapping Contract。显式业务键的分组仍须经过审核后才能进入 TBox 投影。测试：
 `python -m unittest discover -s tests -p test_business_object_discovery.py -v`。
+
+
+### V5.4 第二阶段补充：审核后投影到业务对象 TBox
+
+`run_tbox_pipeline` 增加可选参数 `approved_business_object_ids`。只有显式传入已审核通过的候选 ID，才会调用确定性投影器将多张源表投影为一个业务对象 ObjectType：
+- 聚合兼容属性，并保留 `source_fields` 字段级来源血缘。
+- 每个来源表保留独立 Identity，避免把不同系统的局部主键误当成全局统一身份。
+- 将既有关系端点重定向到合并后的 ObjectType；同一业务对象内部的 FK 不再伪装成自关联关系。
+- 属性类型冲突、源表/对象缺失，或已有 MappingContract / Constraint 引用将被替换的节点时，阻断该候选投影并返回原因。
+- 未传审核 ID 时保持原有表级 TBox 输出；启发式融合建议不会自动进入投影。
+
+示例：
+
+```python
+draft = run_tbox_pipeline(source_metadata=metadata)
+approved_id = draft.business_object_discovery["object_candidates"][0]["id"]
+result = run_tbox_pipeline(
+    source_metadata=metadata,
+    approved_business_object_ids=[approved_id],
+)
+```
+
+投影结果见 `result.business_object_projection`；上线前仍需执行完整 Release Gate 和数据映射模拟。
