@@ -67,6 +67,61 @@ class BusinessObjectDiscoveryTests(unittest.TestCase):
         self.assertEqual(1.0, relation["confidence"])
         self.assertIsNotNone(relation["target_object_candidate"])
 
+    def test_approved_candidate_projects_deterministic_merged_tbox(self):
+        metadata = {
+            "crm_customer": {
+                "source_id": "crm", "business_object_key": "customer",
+                "business_object_name": "客户", "primary_key": "id",
+                "primary_key_source": "pg_constraint",
+                "columns": [
+                    {"name": "id", "kind": "integer", "nullable": False, "unique": True},
+                    {"name": "name", "kind": "text"},
+                ], "foreign_keys": [],
+            },
+            "erp_customer": {
+                "source_id": "erp", "business_object_key": "customer",
+                "business_object_name": "客户", "primary_key": "id",
+                "primary_key_source": "pg_constraint",
+                "columns": [
+                    {"name": "id", "kind": "integer", "nullable": False, "unique": True},
+                    {"name": "name", "kind": "text"},
+                ], "foreign_keys": [],
+            },
+        }
+        draft = run_tbox_pipeline(source_metadata=metadata)
+        candidate_id = draft.business_object_discovery["object_candidates"][0]["id"]
+        approved = run_tbox_pipeline(
+            source_metadata=metadata,
+            approved_business_object_ids=[candidate_id],
+        )
+        self.assertEqual(1, len(approved.schema.object_types))
+        self.assertEqual(2, len(approved.schema.identities))
+        self.assertEqual(2, len(approved.schema.properties))
+        self.assertEqual(candidate_id, next(iter(approved.schema.object_types.values())).metadata["business_object_candidate_id"])
+        self.assertEqual(1, len(approved.business_object_projection["projected"]))
+        self.assertEqual([], approved.schema.validate())
+
+    def test_projection_blocks_incompatible_property_types(self):
+        metadata = {
+            "crm_customer": {
+                "source_id": "crm", "business_object_key": "customer",
+                "primary_key": "id",
+                "columns": [{"name": "id", "kind": "integer"}, {"name": "status", "kind": "integer"}],
+                "foreign_keys": [],
+            },
+            "erp_customer": {
+                "source_id": "erp", "business_object_key": "customer",
+                "primary_key": "id",
+                "columns": [{"name": "id", "kind": "integer"}, {"name": "status", "kind": "text"}],
+                "foreign_keys": [],
+            },
+        }
+        draft = run_tbox_pipeline(source_metadata=metadata)
+        candidate_id = draft.business_object_discovery["object_candidates"][0]["id"]
+        result = run_tbox_pipeline(source_metadata=metadata, approved_business_object_ids=[candidate_id])
+        self.assertEqual(2, len(result.schema.object_types))
+        self.assertEqual("property_type_conflict", result.business_object_projection["blocked"][0]["reason"])
+
     def test_pipeline_exposes_discovery_without_silently_merging_tbox(self):
         metadata = {
             "customer_a": {
