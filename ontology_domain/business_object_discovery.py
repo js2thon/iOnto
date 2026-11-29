@@ -49,9 +49,8 @@ def discover_business_objects(tables: Dict[str, Any]) -> Dict[str, Any]:
     """
     entries = []
     for table_name, table in sorted((tables or {}).items()):
-        metadata = getattr(table, "metadata", {}) or {}
-        explicit_key = str(metadata.get("business_object_key") or "").strip()
-        business_name = str(metadata.get("business_object_name") or "").strip()
+        explicit_key = str(getattr(table, "business_object_key", "") or "").strip()
+        business_name = str(getattr(table, "business_object_name", "") or "").strip()
         identity_cols = _table_identity(table)
         entries.append({
             "table": table_name,
@@ -119,7 +118,7 @@ def discover_business_objects(tables: Dict[str, Any]) -> Dict[str, Any]:
                 identities.append({
                     "source_id": m["source_id"], "table": m["table"],
                     "columns": list(m["identity_columns"]),
-                    "declared": bool(getattr(members[indices.index(m)] if False else None, "primary_key_source", "")),
+                    "declared": bool(getattr(next(t for t in tables.values() if t.table == m["table"]), "primary_key_source", "")),
                 })
             table_to_candidate[_source_table_key(m)] = candidate_id
         property_candidates = []
