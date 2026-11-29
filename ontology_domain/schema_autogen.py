@@ -194,7 +194,12 @@ def is_junction_table(table: AutogenTable) -> bool:
         return False
     fk_cols = {fk.source_column for fk in fks}
     payload = [c for c in table.columns if c.name not in fk_cols]
-    return len(payload) <= 3 and len(table.columns) <= 6
+    declared_key = set(table.primary_key_columns or ([table.primary_key] if table.primary_key else []))
+    # Prefer strong evidence: a composite key made from the FK columns.
+    key_is_fk_pair = bool(declared_key) and declared_key.issubset(fk_cols)
+    # For file sources without declared keys, only a very small payload is accepted.
+    keyless_association = not declared_key and len(payload) <= 1 and len(table.columns) <= 4
+    return (key_is_fk_pair or keyless_association) and len(payload) <= 3 and len(table.columns) <= 8
 
 
 def source_metadata_to_autogen_tables(
