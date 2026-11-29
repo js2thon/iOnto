@@ -201,4 +201,4 @@ V5.1 SQLite repository 的 API 和发布门禁见 [V5 Domain Model 文档](docs/
 - 结构指纹只覆盖数据源身份、字段结构、主键和外键，不纳入样本值与行数等易变统计，便于识别 Schema 变化。
 - 主键推断遇到分数相近的候选时不再静默选择；关联表识别要求更强的复合主键/FK 证据，降低真实业务对象被误删为中间表的风险。
 - 元数据编辑会保留 SQL 类型，并同步更新被重命名字段的 FK target_column 与复合主键定义。
-- 回归测试：`python -m unittest tests.test_source_metadata_quality -v`。
+- 回归测试：`python -m unittest discover -s tests -p test_source_metadata_quality.py -v`。
