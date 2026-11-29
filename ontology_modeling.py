@@ -836,11 +836,18 @@ class AutoOntologyBuilder:
 # 元数据层：表 / 列 / 主键候选 / 外键候选
 # ---------------------------------------------------------------------
 PANDAS_KIND_MAP = {
-    "object": "text", "string": "text",
-    "int64": "integer", "int32": "integer", "int8": "integer",
-    "Int64": "integer",
-    "float64": "float", "float32": "float",
+    # text / string (pandas 1.x object, 2.x string, 3.x str)
+    "object": "text", "string": "text", "str": "text",
+    # integers
+    "int64": "integer", "int32": "integer", "int16": "integer", "int8": "integer",
+    "Int64": "integer", "Int32": "integer", "Int16": "integer", "Int8": "integer",
+    "uint64": "integer", "uint32": "integer", "uint16": "integer", "uint8": "integer",
+    "UInt64": "integer", "UInt32": "integer",
+    # floats
+    "float64": "float", "float32": "float", "Float64": "float", "Float32": "float",
+    # boolean
     "bool": "boolean", "boolean": "boolean",
+    # datetime (exact keys; prefix fallback handled in _column_kind)
     "datetime64[ns]": "date", "datetime64[ns, tz]": "date",
 }
 
@@ -886,9 +893,30 @@ class TableMeta:
 
 def _column_kind(df: pd.DataFrame, col: str,
                  column_kinds: Optional[Dict[str, str]] = None) -> str:
+    """Map a pandas dtype to a coarse ontology kind.
+
+    Prefer explicit overrides (e.g. PG catalog). Fall back to a version-stable
+    dtype map that covers pandas 1.x ``object``, 2.x ``string`` and 3.x ``str``.
+    """
     if column_kinds and col in column_kinds:
         return str(column_kinds[col])
-    return PANDAS_KIND_MAP.get(str(df[col].dtype), "other")
+    dtype_name = str(df[col].dtype)
+    mapped = PANDAS_KIND_MAP.get(dtype_name)
+    if mapped:
+        return mapped
+    # Prefix fallbacks for parameterized / nullable extension dtypes
+    lower = dtype_name.lower()
+    if lower.startswith("str") or lower.startswith("string"):
+        return "text"
+    if lower.startswith("int") or lower.startswith("uint"):
+        return "integer"
+    if lower.startswith("float"):
+        return "float"
+    if lower.startswith("bool"):
+        return "boolean"
+    if lower.startswith("datetime") or lower.startswith("date"):
+        return "date"
+    return "other"
 
 
 def _column_stats(df: pd.DataFrame, col: str) -> Dict[str, Any]:

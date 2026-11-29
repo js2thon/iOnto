@@ -9,6 +9,10 @@ on:
       - "tests/test_ontology_mapping_engine.py"
       - "tests/test_ontology_sqlite_repository.py"
       - "tests/test_ontology_mapping_workbench.py"
+      - "tests/test_tbox_pipeline.py"
+      - "tests/test_schema_autogen.py"
+      - "tests/test_semantic_enrichment.py"
+      - "tests/test_source_metadata.py"
       - "ontology_studio_v3.py"
       - ".github/workflows/v5-domain-model.yml"
   push:
@@ -17,6 +21,8 @@ on:
       - "ontology_domain/**"
       - "tests/test_ontology_domain_models.py"
       - "tests/test_ontology_mapping_workbench.py"
+      - "tests/test_tbox_pipeline.py"
+      - "tests/test_schema_autogen.py"
       - "ontology_studio_v3.py"
       - ".github/workflows/v5-domain-model.yml"
 
@@ -28,12 +34,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      # Domain core is stdlib-only; rdflib is optional via lazy import.
+      # Install pandas only where source_metadata / profiling tests need it.
+      - name: Install minimal test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # pandas: profiling; networkx: ontology_modeling import graph;
+          # rdflib: schema_autogen Turtle export tests
+          python -m pip install "pandas>=2.0" "networkx>=3.0" "rdflib>=7.0"
       - name: Compile domain package
         run: python -m compileall -q ontology_domain
-      - name: Run domain and instance lineage tests
+      - name: Run domain, lineage, mapping and TBox pipeline tests
         run: |
           python -m unittest discover -s tests -p "test_ontology_domain_models.py" -v
           python -m unittest discover -s tests -p "test_ontology_instance_lineage.py" -v
           python -m unittest discover -s tests -p "test_ontology_mapping_engine.py" -v
           python -m unittest discover -s tests -p "test_ontology_sqlite_repository.py" -v
           python -m unittest discover -s tests -p "test_ontology_mapping_workbench.py" -v
+          python -m unittest discover -s tests -p "test_schema_autogen.py" -v
+          python -m unittest discover -s tests -p "test_semantic_enrichment.py" -v
+          python -m unittest discover -s tests -p "test_tbox_pipeline.py" -v
+          python -m unittest discover -s tests -p "test_source_metadata.py" -v

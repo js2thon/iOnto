@@ -13,6 +13,46 @@
 - **问题测评**：CQ 问题集、自动测评、确定性比对、失败归因
 - **版本管理**：快照、差异比较、生命周期、回滚
 
+
+
+## 数据源 → TBox 流水线（V5.2）
+
+统一入口：`ontology_domain.tbox_pipeline.run_tbox_pipeline`。
+
+```text
+source_metadata（PG 注释/PK/FK + 文件画像）
+    → source_metadata_to_autogen_tables
+    → build_schema_from_metadata（规则 TBox）
+         · 复合主键 / PK 打分
+         · 关联表（junction）→ N:M Relationship
+         · 细粒度类型映射（json/uuid/decimal/datetime）
+    → semantic_enrichment（可选 LLM，含样本与统计画像）
+    → apply_suggestions（人工确认后合入，支持 parent 层次）
+    → schema.validate
+```
+
+Python 示例：
+
+```python
+from ontology_domain import run_tbox_pipeline
+from ontology_domain.source_metadata import extract_source_metadata
+
+metadata = extract_source_metadata(raw_data, source_kinds, pg_column_kinds, pg_table_metadata)
+result = run_tbox_pipeline(source_metadata=metadata, version=1)
+schema = result.schema  # OntologySchema
+# result.suggestions  # 若传入 llm_client/llm_model
+```
+
+关键模块：
+
+| 模块 | 职责 |
+|------|------|
+| `source_metadata` | 提取/编辑/持久化表结构与注释 |
+| `schema_autogen` | 规则生成 V5 Schema；元数据桥接 |
+| `semantic_enrichment` | 画像感知 LLM 建议；parent/枚举/标签 |
+| `tbox_pipeline` | 编排上述步骤的统一 API |
+
+
 ## 智能问答架构
 
 问答链路采用确定性执行架构，LLM 不再直接调用本体数据工具：
