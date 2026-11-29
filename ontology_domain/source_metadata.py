@@ -76,7 +76,7 @@ def extract_source_metadata(
             "primary_key": pk or "",
             "primary_key_columns": pk_columns or ([str(pk)] if pk else []),
             "primary_key_source": pk_source if (pk or pk_columns) else "",
-            "source_id": str(pg_meta.get("source_id") or source_kinds.get(name) or "default"),
+            "source_id": str(pg_meta.get("source_id") or "default"),
             "columns": columns,
             "foreign_keys": [
                 {
@@ -225,6 +225,14 @@ def merge_metadata_edits(
             merged[table]["description"] = str(edit["description"] or "")
         if "primary_key" in edit:
             merged[table]["primary_key"] = str(edit["primary_key"] or "")
+            merged[table]["primary_key_columns"] = [merged[table]["primary_key"]] if merged[table]["primary_key"] else []
+            merged[table]["primary_key_source"] = "manual"
+        if "primary_key_columns" in edit:
+            values = edit.get("primary_key_columns") or []
+            if isinstance(values, str):
+                values = [values]
+            merged[table]["primary_key_columns"] = [str(value) for value in values if value]
+            merged[table]["primary_key"] = merged[table]["primary_key_columns"][0] if len(merged[table]["primary_key_columns"]) == 1 else ""
             merged[table]["primary_key_source"] = "manual"
 
         col_edits = edit.get("columns") or []
