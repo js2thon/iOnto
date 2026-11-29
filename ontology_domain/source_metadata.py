@@ -77,6 +77,8 @@ def extract_source_metadata(
             "primary_key_columns": pk_columns or ([str(pk)] if pk else []),
             "primary_key_source": pk_source if (pk or pk_columns) else "",
             "source_id": str(pg_meta.get("source_id") or "default"),
+            "business_object_key": str(pg_meta.get("business_object_key") or ""),
+            "business_object_name": str(pg_meta.get("business_object_name") or ""),
             "columns": columns,
             "foreign_keys": [
                 {
@@ -164,6 +166,8 @@ def source_metadata_fingerprint(metadata: Dict[str, Dict[str, Any]]) -> str:
         if not isinstance(table, dict): continue
         structural[table_name] = {
             "source_id": table.get("source_id", "default"),
+            "business_object_key": table.get("business_object_key", ""),
+            "business_object_name": table.get("business_object_name", ""),
             "columns": sorted([{"name": col.get("name"), "kind": col.get("kind"), "sql_type": col.get("sql_type"), "nullable": col.get("nullable")} for col in (table.get("columns") or []) if isinstance(col, dict)], key=lambda item: str(item.get("name"))),
             "primary_key_columns": table.get("primary_key_columns") or ([table.get("primary_key")] if table.get("primary_key") else []),
             "foreign_keys": sorted([{"source_column": fk.get("source_column"), "target_table": fk.get("target_table"), "target_column": fk.get("target_column")} for fk in (table.get("foreign_keys") or []) if isinstance(fk, dict)], key=lambda item: (str(item.get("source_column")), str(item.get("target_table")), str(item.get("target_column")))),
