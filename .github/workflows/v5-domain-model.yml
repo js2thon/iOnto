@@ -39,8 +39,9 @@ jobs:
       - name: Install minimal test dependencies
         run: |
           python -m pip install --upgrade pip
-          # pandas: source profiling; rdflib: schema_autogen turtle export tests
-          python -m pip install "pandas>=2.0" "rdflib>=7.0"
+          # pandas: profiling; networkx: ontology_modeling import graph;
+          # rdflib: schema_autogen Turtle export tests
+          python -m pip install "pandas>=2.0" "networkx>=3.0" "rdflib>=7.0"
       - name: Compile domain package
         run: python -m compileall -q ontology_domain
       - name: Run domain, lineage, mapping and TBox pipeline tests
