@@ -217,6 +217,7 @@ def merge_metadata_edits(
     统计字段（空值/去重/样本值）保留提取值。
     """
     merged = json.loads(json.dumps(base, ensure_ascii=False))
+    target_rename_maps: Dict[str, Dict[str, str]] = {}
     for table, edit in (edits or {}).items():
         if table not in merged:
             continue
@@ -231,6 +232,7 @@ def merge_metadata_edits(
         stats_by_name = {
             c["name"]: {
                 "unique": c.get("unique", False),
+                "sql_type": c.get("sql_type", ""),
                 "null_count": c.get("null_count", 0),
                 "distinct_count": c.get("distinct_count", 0),
                 "sample_values": c.get("sample_values") or [],
@@ -260,6 +262,7 @@ def merge_metadata_edits(
                 "kind": str(col_edit.get("kind") or "text"),
                 "description": str(col_edit.get("description") or ""),
                 **stats,
+                "sql_type": str(col_edit.get("sql_type") or stats.get("sql_type") or ""),
             })
         if new_cols:
             merged[table]["columns"] = new_cols
@@ -273,6 +276,16 @@ def merge_metadata_edits(
         for fk in merged[table].get("foreign_keys") or []:
             if fk.get("source_column") in rename_map:
                 fk["source_column"] = rename_map[fk["source_column"]]
+        if rename_map:
+            target_rename_maps[table] = rename_map
+
+    # A renamed referenced column must also update FK target_column in every source table.
+    for source_meta in merged.values():
+        for fk in source_meta.get("foreign_keys") or []:
+            target_map = target_rename_maps.get(str(fk.get("target_table") or ""), {})
+            target_column = fk.get("target_column")
+            if target_column in target_map:
+                fk["target_column"] = target_map[target_column]
     return merged
 
 
