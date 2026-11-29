@@ -26,6 +26,7 @@ from .schema_autogen import (
     DEFAULT_FK_MATCH_RATIO_MIN,
     build_schema_from_metadata,
     legacy_ontology_id,
+    pick_primary_key,
     source_metadata_to_autogen_tables,
 )
 from .semantic_enrichment import (
@@ -207,6 +208,13 @@ def run_tbox_pipeline(
         versions = repository.list_schema_versions(oid)
         next_version = max([int(v["version"]) for v in versions] + [0]) + 1
         steps.append(f"persist_version:{next_version}")
+
+    for table_name, table in tables.items():
+        key_columns, _key_type = pick_primary_key(table)
+        if not key_columns:
+            warnings.append(
+                f"identity_unresolved:{table_name}: review candidate key before release"
+            )
 
     schema = build_schema_from_metadata(
         tables,
