@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+import re
 
 from .models import Identity, ObjectType, OntologySchema, Property
 from .schema_autogen import map_kind_to_data_type, stable_id
@@ -15,7 +16,8 @@ class BusinessObjectProjectionResult:
 
 
 def _property_token(value: str) -> str:
-    return str(value or "").strip().replace("-", "_").replace(" ", "_").lower()
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\\1_\\2", str(value or ""))
+    return re.sub(r"[^0-9a-zA-Z一-鿿]+", "_", value).strip("_").lower()
 
 
 def project_approved_business_objects(
@@ -85,7 +87,9 @@ def project_approved_business_objects(
         contract_conflicts = []
         for contract in schema.mapping_contracts.values():
             target = contract.target_ref or {}
-            if target.get("object_type_id") in old_object_ids or target.get("property_id") in old_property_ids:
+            if (target.get("object_type_id") in old_object_ids
+                    or target.get("property_id") in old_property_ids
+                    or target.get("relationship_id") in old_relationship_ids):
                 contract_conflicts.append(contract.id)
             if set(contract.identity_refs or []) & old_identity_ids:
                 contract_conflicts.append(contract.id)
@@ -197,6 +201,10 @@ def project_approved_business_objects(
                 rel.source_object_type_id = merged_object_id
             if rel.target_object_type_id in old_object_ids:
                 rel.target_object_type_id = merged_object_id
+            # A relationship between two source representations of the same
+            # business object becomes an internal join, not a self-relation.
+            if rel.source_object_type_id == rel.target_object_type_id:
+                schema.relationships.pop(rid, None)
 
         schema.properties.update(merged_properties)
         schema.identities.update(merged_identities)
