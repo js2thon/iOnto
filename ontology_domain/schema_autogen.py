@@ -91,6 +91,7 @@ class AutogenTable:
     primary_key_columns: List[str] = field(default_factory=list)
     foreign_keys: List[AutogenForeignKey] = field(default_factory=list)
     source_kind: str = ""
+    source_id: str = "default"
     row_count: int = 0
 
 
@@ -173,11 +174,14 @@ def pick_primary_key(table: AutogenTable) -> Tuple[List[str], str]:
         ((score_pk_candidate(c, row_count=table.row_count), c.name) for c in table.columns),
         key=lambda x: (-x[0], x[1]),
     )
-    if ranked and ranked[0][0] >= 2.0:
+    if not ranked or ranked[0][0] < 1.5:
+        return [], "technical"
+    # Never silently choose between equally plausible key candidates.
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.25:
+        return [], "technical"
+    if ranked[0][0] >= 2.0:
         return [ranked[0][1]], "technical"
-    if ranked and ranked[0][0] >= 1.5:
-        return [ranked[0][1]], "natural"
-    return [], "technical"
+    return [ranked[0][1]], "natural"
 
 
 def is_junction_table(table: AutogenTable) -> bool:
@@ -254,6 +258,7 @@ def source_metadata_to_autogen_tables(
             primary_key_columns=pk_cols,
             foreign_keys=foreign_keys,
             source_kind=str(meta.get("source_kind") or ""),
+            source_id=str(meta.get("source_id") or "default"),
             row_count=int(meta.get("row_count") or 0),
         )
     return tables
@@ -323,7 +328,7 @@ def build_schema_from_metadata(
                 name=f"{table_name} primary key",
                 property_refs=resolved_refs,
                 identity_type=identity_type,
-                metadata={"generated_from": "metadata_primary_key", "columns": list(pk_cols)},
+                metadata={"generated_from": "metadata_primary_key" if table.primary_key_columns else "profile_inference", "columns": list(pk_cols), "source_id": table.source_id},
             )
 
         schema.object_types[object_id] = ObjectType(
@@ -337,7 +342,9 @@ def build_schema_from_metadata(
             metadata={
                 "source_table": table_name,
                 "source_kind": table.source_kind,
+                "source_id": table.source_id,
                 "row_count": table.row_count,
+                "identity_inference": "declared" if table.primary_key_columns else "scored",
             },
         )
 
@@ -396,6 +403,7 @@ def build_schema_from_metadata(
                 "target_column": target_column,
                 "rule": rule,
                 "constraint_name": constraint_name,
+                "source_id": tables[source_table].source_id,
                 "via_junction": via_junction,
             },
         )
