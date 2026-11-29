@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .models import OntologySchema
+from .business_object_discovery import discover_business_objects
 from .source_metadata import source_metadata_fingerprint, validate_source_metadata
 from .schema_autogen import (
     AutogenForeignKey,
@@ -48,6 +49,7 @@ class TBoxPipelineResult:
     source: str = ""  # source_metadata | profiling | modeling | mixed
     validation_report: Dict[str, Any] = field(default_factory=dict)
     source_fingerprint: str = ""
+    business_object_discovery: Dict[str, Any] = field(default_factory=dict)
 
 
 def normalize_tables(
@@ -171,6 +173,9 @@ def run_tbox_pipeline(
     warnings: List[str] = []
     validation_report: Dict[str, Any] = {"valid": True, "errors": [], "warnings": []}
     source_fingerprint = ""
+    business_object_discovery: Dict[str, Any] = {}
+    discovery_summary: Dict[str, Any] = {}
+    business_object_projection: Dict[str, Any] = {}
 
     source = source_label
     if not source:
@@ -202,6 +207,15 @@ def run_tbox_pipeline(
         raise ValueError("TBox pipeline requires source_metadata or autogen_tables")
     steps.append(f"normalize:{len(tables)}_tables")
 
+    business_object_discovery = discover_business_objects(tables)
+    discovery_summary = business_object_discovery.get("summary", {})
+    steps.append(
+        "business_object_discovery:"
+        f"objects={discovery_summary.get('object_candidate_count', 0)},"
+        f"merges={discovery_summary.get('merge_candidate_count', 0)},"
+        f"relations={discovery_summary.get('relation_candidate_count', 0)}"
+    )
+
     oid = ontology_id or legacy_ontology_id()
     next_version = version
     if persist and repository is not None:
@@ -226,6 +240,7 @@ def run_tbox_pipeline(
     schema.metadata["source_fingerprint"] = source_fingerprint or None
     schema.metadata["source_table_count"] = len(tables)
     schema.metadata["pipeline_version"] = "5.4"
+    schema.metadata["business_object_discovery"] = discovery_summary
     steps.append(
         f"rule_tbox:objects={len(schema.object_types)}"
         f",props={len(schema.properties)}"
@@ -276,4 +291,5 @@ def run_tbox_pipeline(
         source=source,
         validation_report=validation_report,
         source_fingerprint=source_fingerprint,
+        business_object_discovery=business_object_discovery,
     )
