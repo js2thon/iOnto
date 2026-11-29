@@ -16,7 +16,7 @@ class BusinessObjectProjectionResult:
 
 
 def _property_token(value: str) -> str:
-    value = re.sub(r"([a-z0-9])([A-Z])", r"\\1_\\2", str(value or ""))
+    value = re.sub(r"([a-z0-9])([A-Z])", lambda match: match.group(1) + "_" + match.group(2), str(value or ""))
     return re.sub(r"[^0-9a-zA-Z一-鿿]+", "_", value).strip("_").lower()
 
 
