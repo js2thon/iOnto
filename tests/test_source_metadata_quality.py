@@ -90,7 +90,7 @@ class SourceMetadataQualityTests(unittest.TestCase):
             table="records",
             row_count=100,
             columns=[
-                AutogenColumn(name="id", kind="integer", unique=True, nullable=False,
+                AutogenColumn(name="id", kind="text", unique=True, nullable=False,
                               null_count=0, distinct_count=100),
                 AutogenColumn(name="record_code", kind="text", unique=True, nullable=False,
                               null_count=0, distinct_count=100),
