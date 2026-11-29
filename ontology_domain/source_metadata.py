@@ -234,6 +234,10 @@ def merge_metadata_edits(
             continue
         if "description" in edit:
             merged[table]["description"] = str(edit["description"] or "")
+        if "business_object_key" in edit:
+            merged[table]["business_object_key"] = str(edit["business_object_key"] or "").strip()
+        if "business_object_name" in edit:
+            merged[table]["business_object_name"] = str(edit["business_object_name"] or "").strip()
         if "primary_key" in edit:
             merged[table]["primary_key"] = str(edit["primary_key"] or "")
             merged[table]["primary_key_columns"] = [merged[table]["primary_key"]] if merged[table]["primary_key"] else []
