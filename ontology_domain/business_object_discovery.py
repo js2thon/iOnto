@@ -35,7 +35,13 @@ def _table_identity(table: Any) -> List[str]:
 
 
 def _source_table_key(table: Any) -> str:
-    return f"{table.source_id or 'default'}::{table.table}"
+    if isinstance(table, dict):
+        source_id = table.get("source_id") or "default"
+        table_name = table.get("table") or ""
+    else:
+        source_id = getattr(table, "source_id", "default") or "default"
+        table_name = getattr(table, "table", "") or ""
+    return f"{source_id}::{table_name}"
 
 
 def discover_business_objects(tables: Dict[str, Any]) -> Dict[str, Any]:
