@@ -20,6 +20,12 @@ from .semantic_enrichment import (
     ColumnSuggestion, EnhancementSuggestions, TableSuggestion,
     apply_suggestions, request_suggestions,
 )
+from .schema_autogen import (
+    AutogenColumn, AutogenForeignKey, AutogenTable,
+    build_schema_from_metadata, source_metadata_to_autogen_tables,
+    autogen_tables_from_table_metas, legacy_ontology_id,
+)
+from .tbox_pipeline import TBoxPipelineResult, run_tbox_pipeline, normalize_tables
 
 __all__ = [
     "SCHEMA_VERSION", "Constraint", "Identity", "MappingContract", "ObjectType",
@@ -34,4 +40,8 @@ __all__ = [
     "validate_edit_plan",
     "ColumnSuggestion", "EnhancementSuggestions", "TableSuggestion",
     "apply_suggestions", "request_suggestions",
+    "AutogenColumn", "AutogenForeignKey", "AutogenTable",
+    "build_schema_from_metadata", "source_metadata_to_autogen_tables",
+    "autogen_tables_from_table_metas", "legacy_ontology_id",
+    "TBoxPipelineResult", "run_tbox_pipeline", "normalize_tables",
 ]

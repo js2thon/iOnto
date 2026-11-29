@@ -4,8 +4,10 @@
 不直接修改 OntologySchema。建议经 UI 人工确认后由 apply_suggestions
 合入 schema，保持与映射工作台一致的审核风格。
 
-LLM 输出强制 JSON schema，解析失败/字段缺失时降级为空建议，
-不阻断规则生成的 TBox 主流程。
+Enhancements:
+- Profile-aware prompt（样本值、唯一率、空值率）
+- suggested_parent 落地为 metadata.parent_object_type_name / hierarchy
+- 属性 label 与 description 分离
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ from .models import ObjectType, OntologySchema, Property, SemanticTerms
 MAX_TABLES_PER_REQUEST = 25
 MAX_COLUMNS_PER_TABLE = 40
 
-_PROMPT_TEMPLATE = """你是企业本体建模专家。根据以下数据表结构，为每个业务对象生成语义增强建议。
+_PROMPT_TEMPLATE = """你是企业本体建模专家。根据以下数据表结构与数据画像，为每个业务对象生成语义增强建议。
 
 要求：
 1. business_definition：一句话业务定义（中文，说明这个对象在企业中代表什么）
@@ -26,8 +28,11 @@ _PROMPT_TEMPLATE = """你是企业本体建模专家。根据以下数据表结�
 3. label_en：英文显示名（驼峰式）
 4. aliases：业务别名列表（含中英文，最多 5 个）
 5. suggested_category：从 master/transaction/organization/process/reference/event/other 中选一个
-6. suggested_parent：候选父类名（仅当有明确层次关系时给出，否则为 null）
-7. columns：每个列的语义建议（description 一句话中文说明；enum_values 仅当列明显是枚举时给出候选值列表，否则为空）
+6. suggested_parent：候选父类名（仅当有明确层次关系时给出表名或业务类名，否则为 null）
+7. columns：每个列的语义建议：
+   - label：短显示名（中文优先，2-8 字）
+   - description：一句话中文说明
+   - enum_values：仅当列明显是枚举时给出候选值列表，否则为空
 
 只输出紧凑 JSON，不要换行缩进，结构如下：
 {{
@@ -41,19 +46,20 @@ _PROMPT_TEMPLATE = """你是企业本体建模专家。根据以下数据表结�
       "suggested_category": "master",
       "suggested_parent": null,
       "columns": [
-        {{"column": "列名", "description": "...", "enum_values": []}}
+        {{"column": "列名", "label": "...", "description": "...", "enum_values": []}}
       ]
     }}
   ]
 }}
 
-表结构：
+表结构与画像：
 {schema_text}"""
 
 
 @dataclass
 class ColumnSuggestion:
     column: str
+    label: str = ""
     description: str = ""
     enum_values: List[Any] = field(default_factory=list)
 
@@ -84,23 +90,45 @@ class EnhancementSuggestions:
 
 
 def _schema_text_from_tables(tables: Dict[str, Any]) -> str:
-    """把 AutogenTable 字典渲染成紧凑的表结构文本（供 LLM 阅读）。"""
+    """把 AutogenTable 字典渲染成带画像的表结构文本（供 LLM 阅读）。"""
     lines: List[str] = []
     for name, table in tables.items():
-        cols = ", ".join(
-            f"{c.name}({c.kind})" for c in (table.columns or [])[:MAX_COLUMNS_PER_TABLE]
-        )
+        col_parts = []
+        for c in (table.columns or [])[:MAX_COLUMNS_PER_TABLE]:
+            part = f"{c.name}({c.kind}"
+            if getattr(c, "unique", False):
+                part += ",unique"
+            if not getattr(c, "nullable", True):
+                part += ",notnull"
+            dc = getattr(c, "distinct_count", 0) or 0
+            nc = getattr(c, "null_count", 0) or 0
+            if dc or nc:
+                part += f",dist={dc},null={nc}"
+            samples = list(getattr(c, "sample_values", None) or [])[:3]
+            if samples:
+                sample_s = ",".join(str(v)[:20] for v in samples)
+                part += f",ex=[{sample_s}]"
+            desc = getattr(c, "description", "") or ""
+            if desc:
+                part += f",desc={desc[:30]}"
+            part += ")"
+            col_parts.append(part)
+        cols = ", ".join(col_parts)
         pk = f" PK={table.primary_key}" if table.primary_key else ""
+        pk_cols = getattr(table, "primary_key_columns", None) or []
+        if pk_cols and len(pk_cols) > 1:
+            pk = f" PK=({','.join(pk_cols)})"
         fks = ""
         for fk in (table.foreign_keys or [])[:10]:
             fks += f" FK:{fk.source_column}->{fk.target_table}.{fk.target_column}"
         desc = f" -- {table.description}" if table.description else ""
-        lines.append(f"{name}({cols}{pk}{fks}){desc}")
+        rc = getattr(table, "row_count", 0) or 0
+        rows = f" rows={rc}" if rc else ""
+        lines.append(f"{name}({cols}{pk}{fks}){rows}{desc}")
     return "\n".join(lines)
 
 
 def _parse_llm_json(raw: str) -> Dict[str, Any]:
-    """解析 LLM 返回的 JSON；容忍 markdown 代码块包裹。"""
     text = (raw or "").strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -114,7 +142,6 @@ def _parse_llm_json(raw: str) -> Dict[str, Any]:
 
 
 def _coerce_suggestions(data: Dict[str, Any]) -> List[TableSuggestion]:
-    """把 LLM JSON 转成 TableSuggestion 列表；字段缺失/类型错误时降级。"""
     result: List[TableSuggestion] = []
     for raw in data["tables"]:
         if not isinstance(raw, dict) or not raw.get("table"):
@@ -128,6 +155,7 @@ def _coerce_suggestions(data: Dict[str, Any]) -> List[TableSuggestion]:
                 enum_values = []
             columns.append(ColumnSuggestion(
                 column=str(col["column"]),
+                label=str(col.get("label") or ""),
                 description=str(col.get("description") or ""),
                 enum_values=[v for v in enum_values if v is not None][:20],
             ))
@@ -153,13 +181,9 @@ def request_suggestions(
     model: str,
     tables: Dict[str, Any],
     *,
-    max_tokens: int = 3000,
+    max_tokens: int = 4000,
 ) -> EnhancementSuggestions:
-    """调用 LLM 生成语义增强建议。
-
-    任何失败（网络/解析/超时）都返回带 error 的空建议，
-    不抛异常——规则生成的 TBox 始终可用。
-    """
+    """调用 LLM 生成语义增强建议。失败时降级为空建议，不阻断主流程。"""
     if not tables:
         return EnhancementSuggestions(error="no tables")
     try:
@@ -177,7 +201,7 @@ def request_suggestions(
             tables=_coerce_suggestions(data),
             model=model,
         )
-    except Exception as exc:  # LLM 是增强路径，失败降级
+    except Exception as exc:
         return EnhancementSuggestions(model=model, error=str(exc))
 
 
@@ -190,8 +214,11 @@ def apply_suggestions(
     """把人工确认后的建议合入 schema，返回修改的实体数。
 
     accepted_tables 形如 {"employees": {"definition": True, "label": True,
-    "aliases": True, "category": True, "columns": {"name": True}}}；
-    None 表示全部接受。只覆盖语义字段，不动结构（属性/关系/主键）。
+    "aliases": True, "category": True, "parent": True,
+    "columns": {"name": True}}}；None 表示全部接受。
+    只覆盖语义字段，不动结构（属性列表/关系/主键）。
+    parent 写入 ObjectType.metadata["parent_object_type_name"]，
+    若父类已在 schema 中则同时写入 parent_object_type_id。
     """
     modified = 0
     name_to_type: Dict[str, ObjectType] = {
@@ -205,7 +232,7 @@ def apply_suggestions(
         if accepted is None:
             accepted = {
                 "definition": True, "label": True, "aliases": True,
-                "category": True, "columns": {},
+                "category": True, "parent": True, "columns": {},
             }
         touched = False
 
@@ -217,7 +244,7 @@ def apply_suggestions(
             touched = True
         if accepted.get("aliases") and suggestion.aliases:
             obj.semantic_terms = SemanticTerms(
-                business_definition=suggestion.business_definition,
+                business_definition=suggestion.business_definition or obj.semantic_terms.business_definition,
                 aliases=list(suggestion.aliases),
             )
             touched = True
@@ -227,6 +254,14 @@ def apply_suggestions(
             {"master", "transaction", "organization", "process", "reference", "event", "other"}
         ):
             obj.object_category = suggestion.suggested_category
+            touched = True
+
+        if accepted.get("parent") and suggestion.suggested_parent:
+            parent_name = suggestion.suggested_parent.strip()
+            obj.metadata["parent_object_type_name"] = parent_name
+            parent_obj = name_to_type.get(parent_name)
+            if parent_obj is not None and parent_obj.id != obj.id:
+                obj.metadata["parent_object_type_id"] = parent_obj.id
             touched = True
 
         col_accepted = accepted.get("columns") or {}
@@ -239,12 +274,17 @@ def apply_suggestions(
                     col_ok = col_accepted.get(col_suggestion.column, True)
                     if col_ok and col_suggestion.description:
                         prop.description = col_suggestion.description
+                        touched = True
+                    if col_ok and col_suggestion.label:
+                        prop.label = col_suggestion.label[:40]
+                        touched = True
+                    elif col_ok and col_suggestion.description and not prop.label:
                         prop.label = col_suggestion.description[:40]
                         touched = True
                     if (
                         col_ok
                         and col_suggestion.enum_values
-                        and prop.data_type == "string"
+                        and prop.data_type in {"string", "enum"}
                     ):
                         prop.data_type = "enum"
                         prop.enum_values = list(col_suggestion.enum_values)
