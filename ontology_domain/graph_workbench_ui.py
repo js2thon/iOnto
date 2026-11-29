@@ -18,7 +18,7 @@ from ontology_domain import OntologySchema, SQLiteOntologyRepository
 from ontology_domain.instances import OntologyInstance
 from ontology_domain.mapping_workbench import load_latest_schema
 from ontology_domain.rdf_projection import (
-    ProjectionError, export_turtle, run_shacl_validation,
+    ProjectionError, export_trig, export_turtle, run_shacl_validation,
 )
 
 
@@ -60,14 +60,21 @@ def _load_v5_schema() -> OntologySchema | None:
 
 
 def _latest_schema_with_instances(repository: SQLiteOntologyRepository) -> OntologySchema | None:
-    """Find the most recent schema version that has a succeeded mapping run."""
+    """Find the most recent schema version that has a succeeded mapping run.
+
+    Uses the same legacy-derived ontology id as schema_autogen/legacy_adapter
+    so the fallback actually matches persisted versions.
+    """
+    from ontology_domain.schema_autogen import legacy_ontology_id
+
+    ontology_id = legacy_ontology_id()
     try:
-        rows = repository.list_schema_versions("ontology:demo-canvas")
+        rows = repository.list_schema_versions(ontology_id)
     except Exception:
         return None
     for row in sorted(rows, key=lambda r: int(r["version"]), reverse=True):
         try:
-            schema = repository.load_schema("ontology:demo-canvas", int(row["version"]))
+            schema = repository.load_schema(ontology_id, int(row["version"]))
         except Exception:
             continue
         if _load_instances(schema, repository):
@@ -101,6 +108,15 @@ def _load_instances(schema: OntologySchema, repository: SQLiteOntologyRepository
 
 def render_graph_workbench() -> None:
     st.subheader("知识图谱工作台")
+
+    legacy_ontology = st.session_state.get("ontology_v2")
+    if legacy_ontology is not None and getattr(legacy_ontology, "virtual_source", None) is not None:
+        st.info(
+            "当前为虚拟模式（OBDA）：实例在查询时实时访问源，"
+            "知识图谱工作台的 SHACL/推理/画布/导出需要物化实例，暂不支持虚拟模式。"
+            "请在数据源页改用「加载选中表并自动生成本体」。"
+        )
+        return
 
     schema = _load_v5_schema()
     if schema is None:
@@ -188,15 +204,49 @@ def _render_shacl_panel(schema: OntologySchema, instances: List[OntologyInstance
 
 
 def _render_export_panel(schema: OntologySchema, instances: List[OntologyInstance]) -> None:
-    if not instances:
-        st.info("尚无实例可导出。")
+    from ontology_domain.canvas_server import ensure_data_dir, get_canvas_server
+
+    export_mode = st.radio(
+        "导出格式",
+        options=["turtle", "trig"],
+        format_func={"turtle": "Turtle（T-Box + A-Box）", "trig": "TriG（含推理命名图）"}.get,
+        horizontal=True,
+        key="gw_export_mode",
+    )
+
+    if export_mode == "trig":
+        inferred = st.session_state.get("gw_reasoning_inferred")
+        try:
+            trig = export_trig(schema, instances, inferred=inferred)
+        except ProjectionError as exc:
+            st.error(f"导出失败：{exc}")
+            return
+        st.caption(
+            f"TriG 共 {len(trig)} 字符：urn:ionto:data（T-Box + A-Box）"
+            + (" + urn:ionto:inferred（推理图）" if inferred is not None else "")
+            + "。可直接拖入 Ontosphere 或用 rdfUrl 加载。"
+        )
+        st.code(trig, language="turtle")
+        st.download_button(
+            "下载 TriG 文件",
+            data=trig,
+            file_name=f"ionto_{schema.ontology_id.replace(':', '_')}_v{schema.version}.trig",
+            mime="application/trig",
+            key="gw_download_trig",
+        )
+        _render_ontosphere_roundtrip(schema, trig, "trig")
         return
+
     try:
         turtle = export_turtle(schema, instances)
     except ProjectionError as exc:
         st.error(f"导出失败：{exc}")
         return
-    st.caption(f"Turtle 共 {len(turtle)} 字符（含 T-Box 与 A-Box）。")
+    st.caption(
+        f"Turtle 共 {len(turtle)} 字符"
+        + ("（含 T-Box 与 A-Box）" if instances else "（仅 T-Box，尚无实例）")
+        + "。"
+    )
     st.code(turtle, language="turtle")
     st.download_button(
         "下载 Turtle 文件",
@@ -205,6 +255,96 @@ def _render_export_panel(schema: OntologySchema, instances: List[OntologyInstanc
         mime="text/turtle",
         key="gw_download_turtle",
     )
+    _render_ontosphere_roundtrip(schema, turtle, "turtle")
+
+
+def _render_ontosphere_roundtrip(
+    schema: OntologySchema, content: str, fmt: str
+) -> None:
+    """Ontosphere 精炼往返：推送当前版本 → 在 Ontosphere 中精炼 → 回写 iOnto。"""
+    from ontology_domain.canvas_server import ensure_data_dir, get_canvas_server
+
+    with st.expander("在 Ontosphere 中精炼（往返闭环）", expanded=False):
+        st.caption(
+            "把当前版本推送到本地 Ontosphere 实例进行专业精炼"
+            "（画布编辑、OWL 2 DL 推理、SHACL 验证）；"
+            "精炼后导出的 Turtle/TriG 可回写 iOnto 生成新版本。"
+        )
+
+        c_push, c_open = st.columns(2)
+        pushed_url = st.session_state.get("gw_ontosphere_pushed_url")
+        with c_push:
+            if st.button("推送到 Ontosphere", type="primary", key="gw_push_ontosphere"):
+                try:
+                    data_dir = ensure_data_dir()
+                    file_name = (
+                        f"ionto_{schema.ontology_id.replace(':', '_')}"
+                        f"_v{schema.version}_refine.{fmt}"
+                    )
+                    (data_dir / file_name).write_text(content, encoding="utf-8")
+                    server = get_canvas_server()
+                    pushed_url = server.data_url(file_name)
+                    st.session_state.gw_ontosphere_pushed_url = pushed_url
+                    st.success(f"已推送：{file_name}")
+                except Exception as exc:
+                    st.error(f"推送失败：{exc}")
+
+        with c_open:
+            if pushed_url:
+                server = get_canvas_server()
+                canvas_url = server.canvas_url(
+                    pushed_url, view_mode="tbox",
+                    ontology_url=pushed_url,
+                )
+                st.link_button(
+                    "打开 Ontosphere 精炼",
+                    canvas_url,
+                    use_container_width=True,
+                )
+            else:
+                st.info("先推送当前版本，再打开 Ontosphere。")
+
+        _render_ontosphere_writeback(schema)
+
+
+def _render_ontosphere_writeback(schema: OntologySchema) -> None:
+    """从 Ontosphere 导出的 RDF 回写 iOnto（生成新 V5 版本）。"""
+    from ontology_domain.rdf_projection import import_refined_rdf
+
+    uploaded = st.file_uploader(
+        "上传 Ontosphere 精炼后的 RDF 文件",
+        type=["ttl", "trig", "turtle"],
+        key="gw_ontosphere_writeback_upload",
+    )
+    if uploaded is None:
+        return
+
+    try:
+        content = uploaded.read().decode("utf-8")
+    except UnicodeDecodeError:
+        st.error("文件不是 UTF-8 文本。")
+        return
+
+    if st.button("回写为新版本", type="primary", key="gw_writeback_apply"):
+        try:
+            with st.spinner("解析精炼后的 RDF 并生成新版本…"):
+                repository = SQLiteOntologyRepository()
+                new_schema = import_refined_rdf(
+                    schema, content, repository,
+                    source="ontosphere_refine",
+                )
+            st.session_state.v5_autogen_schema = new_schema
+            st.success(
+                f"已回写为版本 {new_schema.version}："
+                f"{len(new_schema.object_types)} 业务对象 · "
+                f"{len(new_schema.properties)} 属性 · "
+                f"{len(new_schema.relationships)} 关系。"
+            )
+            st.rerun()
+        except ProjectionError as exc:
+            st.error(f"回写失败：{exc}")
+        except Exception as exc:
+            st.error(f"回写失败：{exc}")
 
 
 def _render_reasoning_panel(schema: OntologySchema, instances: List[OntologyInstance]) -> None:

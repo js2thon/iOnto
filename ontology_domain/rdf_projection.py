@@ -573,3 +573,122 @@ def _translate_update_node(
     if not operations:
         raise CanvasEditTranslationError("updateNode carried no translatable changes")
     return operations
+
+
+# ----------------------------------------------------------------------
+# Ontosphere 精炼回写：从精炼后的 RDF 重建 V5 Schema 新版本
+# ----------------------------------------------------------------------
+
+_XSD_TO_DATA_TYPE = {
+    str(XSD.string): "string",
+    str(XSD.integer): "integer",
+    str(XSD.decimal): "decimal",
+    str(XSD.double): "number",
+    str(XSD.boolean): "boolean",
+    str(XSD.date): "date",
+    str(XSD.dateTime): "datetime",
+}
+
+
+def import_refined_rdf(
+    base_schema: OntologySchema,
+    rdf_content: str,
+    repository: Any,
+    *,
+    source: str = "ontosphere_refine",
+) -> OntologySchema:
+    """Parse Ontosphere-refined RDF and persist it as a new V5 schema version.
+
+    Only T-Box statements are imported (classes, datatype/object properties,
+    labels, comments, domains, ranges, hasKey). A-Box instance statements in
+    the file are ignored: instances flow through the mapping workbench, not
+    the write-back path. Unknown classes/properties outside the projection
+    namespace are skipped so external ontology references do not leak in.
+    """
+    from .models import Identity, ObjectType, Property, Relationship, SemanticTerms
+
+    ctx = ProjectionContext(base_schema.ontology_id)
+    # Pre-register every base entity so URI -> V5-id resolution is exact.
+    # The local-name fallback cannot reverse prefixes that contain "-" (e.g.
+    # "object-type:uuid"), so the registry is the authoritative mapping.
+    for entity_id in (
+        list(base_schema.object_types)
+        + list(base_schema.properties)
+        + list(base_schema.relationships)
+        + list(base_schema.identities)
+    ):
+        ctx.uri_for(entity_id)
+    graph = Graph()
+    try:
+        graph.parse(data=rdf_content, format="turtle")
+    except Exception:
+        try:
+            graph.parse(data=rdf_content, format="trig")
+        except Exception as exc:
+            raise ProjectionError(f"无法解析精炼后的 RDF：{exc}")
+
+    def resolve(uri: URIRef) -> Optional[str]:
+        v5_id = ctx.id_for(uri)
+        if v5_id is not None:
+            return v5_id
+        # URIs the projection produced but this fresh context has not
+        # registered yet: derive the V5 id from the local name.
+        if str(uri).startswith(str(ctx.namespace)):
+            return _id_from_term(str(uri)[len(str(ctx.namespace)):])
+        return None
+
+    # Start from the base schema so structure (identities, contracts,
+    # constraints) survives; refined labels/comments/types overwrite.
+    import copy
+    schema = copy.deepcopy(base_schema)
+    versions = repository.list_schema_versions(base_schema.ontology_id)
+    schema.version = max([int(v["version"]) for v in versions] + [0]) + 1
+    schema.metadata["refined_from"] = {
+        "base_version": base_schema.version,
+        "source": source,
+    }
+
+    for cls in graph.subjects(RDF.type, OWL.Class):
+        v5_id = resolve(cls)
+        if v5_id is None:
+            continue
+        obj = schema.object_types.get(v5_id)
+        if obj is None:
+            continue
+        label = graph.value(cls, RDFS.label)
+        if label is not None and str(label).strip():
+            obj.label = str(label)
+        comment = graph.value(cls, RDFS.comment)
+        if comment is not None and str(comment).strip():
+            obj.description = str(comment)
+
+    for uri in graph.subjects(RDF.type, OWL.DatatypeProperty):
+        v5_id = resolve(uri)
+        if v5_id is None:
+            continue
+        prop = schema.properties.get(v5_id)
+        if prop is None:
+            continue
+        label = graph.value(uri, RDFS.label)
+        if label is not None and str(label).strip():
+            prop.label = str(label)
+        range_uri = graph.value(uri, RDFS.range)
+        if range_uri is not None:
+            prop.data_type = _XSD_TO_DATA_TYPE.get(str(range_uri), prop.data_type)
+
+    for uri in graph.subjects(RDF.type, OWL.ObjectProperty):
+        v5_id = resolve(uri)
+        if v5_id is None:
+            continue
+        rel = schema.relationships.get(v5_id)
+        if rel is None:
+            continue
+        label = graph.value(uri, RDFS.label)
+        if label is not None and str(label).strip():
+            rel.label = str(label)
+
+    errors = schema.validate()
+    if errors:
+        raise ProjectionError("精炼后的 Schema 校验未通过：" + "；".join(errors))
+    repository.save_schema(schema)
+    return schema

@@ -47,6 +47,14 @@ import streamlit as st
 from ontology_query_pipeline import execute_query_pipeline
 from ontology_domain.mapping_workbench_ui import render_mapping_workbench
 from ontology_domain.graph_workbench_ui import render_graph_workbench
+from ontology_domain.source_metadata import (
+    extract_source_metadata,
+    load_source_metadata,
+    merge_metadata_edits,
+    metadata_to_rows,
+    rename_columns_in_data,
+    save_source_metadata,
+)
 from obda import (
     PostgresVirtualSource,
     RegisteredSource,
@@ -1607,6 +1615,7 @@ QUESTION_SETS_DIR = os.path.join(WORKSPACE_DIR, "question_sets")
 EVAL_RUNS_DIR = os.path.join(WORKSPACE_DIR, "eval_runs")
 CURRENT_POINTER_FILE = os.path.join(WORKSPACE_DIR, "current.json")
 SOURCE_REGISTRY_FILE = os.path.join(WORKSPACE_DIR, "source_registry.json")
+SOURCE_METADATA_FILE = os.path.join(WORKSPACE_DIR, "source_metadata.json")
 
 VERSION_STATUS_FLOW = ["draft", "validated", "released", "deprecated"]
 
@@ -2230,6 +2239,8 @@ if "pg_column_kinds_v2" not in st.session_state:
     st.session_state.pg_column_kinds_v2 = {}
 if "pg_table_metadata_v2" not in st.session_state:
     st.session_state.pg_table_metadata_v2 = {}
+if "source_metadata_v2" not in st.session_state:
+    st.session_state.source_metadata_v2 = load_source_metadata(SOURCE_METADATA_FILE)
 if "design_next_id" not in st.session_state:
     st.session_state.design_next_id = 0
 
@@ -2295,20 +2306,49 @@ with st.sidebar:
 # ---------------------------------------------------------------------
 # 页面 1：Pipeline 总览
 # ---------------------------------------------------------------------
+def _v5_pipeline_stats() -> Dict[str, int]:
+    """V5 侧 pipeline 统计（schema 版本数 / 映射运行数 / 发布数 / 实例数）。"""
+    try:
+        from ontology_domain.schema_autogen import legacy_ontology_id
+        from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+
+        repository = SQLiteOntologyRepository()
+        ontology_id = legacy_ontology_id()
+        versions = repository.list_schema_versions(ontology_id)
+        releases = repository.list_releases(ontology_id)
+        runs = repository.list_mapping_runs(ontology_id, max([int(v["version"]) for v in versions] + [0]), limit=1) if versions else []
+        instance_count = 0
+        if runs:
+            run = repository.load_mapping_run(runs[0]["run_id"])
+            instance_count = len(run.get("instances") or {})
+        return {
+            "schema_versions": len(versions),
+            "mapping_runs": len(runs),
+            "releases": len(releases),
+            "instances": instance_count,
+        }
+    except Exception:
+        return {"schema_versions": 0, "mapping_runs": 0, "releases": 0, "instances": 0}
+
+
 def render_overview() -> None:
     ontology = st.session_state.ontology_v2
 
     st.subheader("Pipeline 总览")
 
-    # 五阶段状态流
+    v5_stats = _v5_pipeline_stats()
+
+    # 七阶段状态流（含映射工作台与知识图谱工作台）
     stages = [
         ("数据源", bool(st.session_state.raw_data_v2) or ontology is not None),
         ("本体建模", ontology is not None),
+        ("映射工作台", v5_stats["mapping_runs"] > 0),
+        ("知识图谱工作台", v5_stats["instances"] > 0),
         ("智能问答", ontology is not None and bool(api_key)),
         ("问题测评", len(list_eval_runs()) > 0),
-        ("版本管理", len(list_versions()) > 0),
+        ("版本管理", len(list_versions()) > 0 or v5_stats["releases"] > 0),
     ]
-    cols = st.columns(5)
+    cols = st.columns(len(stages))
     for col, (name, ready) in zip(cols, stages):
         col.metric(name, "就绪" if ready else "待完成")
 
@@ -2345,6 +2385,15 @@ def render_overview() -> None:
             m2.metric("实体实例", ontology.links.number_of_nodes())
             m3.metric("关系类型", len(ontology.link_types))
             m4.metric("关系实例", ontology.links.number_of_edges())
+
+    # V5 Pipeline 统计（TBox 版本 / 映射运行 / 发布 / 实例）
+    if v5_stats["schema_versions"] > 0:
+        st.subheader("V5 Pipeline 统计")
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("TBox 版本", v5_stats["schema_versions"])
+        v2.metric("映射运行", v5_stats["mapping_runs"])
+        v3.metric("发布版本", v5_stats["releases"])
+        v4.metric("物化实例", v5_stats["instances"])
 
     # 最近一次测评指标
     runs = list_eval_runs()
@@ -2444,6 +2493,11 @@ def _commit_raw_data(
     st.session_state.source_kinds_v2 = {str(name): source_kind for name in (preview_data or {})}
     st.session_state.pop("v5_mapping_preview", None)
     st.session_state.pop("v5_mapping_last_run", None)
+    # 数据源变更后旧 schema 不再匹配，强制映射工作台重新初始化
+    st.session_state.pop("v5_mapping_schema", None)
+    st.session_state.pop("v5_mapping_source_fingerprint", None)
+    st.session_state.pop("v5_mapping_source_changed", None)
+    st.session_state.pop("v5_mapping_schema_source", None)
     st.session_state.messages_v2 = []
     st.session_state.manual_links_config = []
     st.session_state.pk_config = {}
@@ -2453,6 +2507,17 @@ def _commit_raw_data(
     if source_kind != "postgresql":
         st.session_state.pg_column_kinds_v2 = {}
         st.session_state.pg_table_metadata_v2 = {}
+
+    # 自动提取表结构与元数据（数据源页可视化 + 可编辑保存）
+    try:
+        st.session_state.source_metadata_v2 = extract_source_metadata(
+            st.session_state.raw_data_v2,
+            st.session_state.source_kinds_v2,
+            st.session_state.get("pg_column_kinds_v2") or {},
+            st.session_state.get("pg_table_metadata_v2") or {},
+        )
+    except Exception:
+        st.session_state.source_metadata_v2 = {}
 
     if not auto_build:
         st.session_state.ontology_v2 = None
@@ -2583,6 +2648,11 @@ def _autogenerate_v5_schema_from_ontology(ontology: "Ontology") -> None:
         repository = SQLiteOntologyRepository()
         schema = autogenerate_and_persist(tables, repository)
         st.session_state.v5_autogen_schema = schema
+        # 建模重建后 TBox 已变，映射工作台的旧 schema 失效
+        st.session_state.pop("v5_mapping_schema", None)
+        st.session_state.pop("v5_mapping_source_fingerprint", None)
+        st.session_state.pop("v5_mapping_source_changed", None)
+        st.session_state.pop("v5_mapping_schema_source", None)
     except Exception:
         st.session_state.pop("v5_autogen_schema", None)
 
@@ -2924,6 +2994,9 @@ def render_data_source() -> None:
                 else:
                     st.info("当前 Schema 下没有基表。")
 
+    # ---- 表结构与元数据：可视化 + 编辑 + 保存 ----
+    _render_source_metadata_panel()
+
     if st.session_state.ontology_v2 is not None:
         ont = st.session_state.ontology_v2
         st.success(
@@ -2937,6 +3010,181 @@ def render_data_source() -> None:
             f"已读取 {len(st.session_state.raw_data_v2)} 个数据表，"
             "但尚未生成有效本体。请到「本体建模」配置主键后重新生成。"
         )
+
+
+def _render_source_metadata_panel() -> None:
+    """数据源页的表结构/元数据面板：提取结果可视化 + 编辑保存。"""
+    metadata = st.session_state.get("source_metadata_v2") or {}
+    if not metadata:
+        return
+
+    st.divider()
+    st.subheader("表结构与元数据")
+    st.caption(
+        "自动提取的列类型、空值、唯一性、样本值与 PG 注释/主键/外键；"
+        "可编辑表描述、列描述并确认主键，保存后供建模使用。"
+    )
+
+    tab_overview, tab_edit = st.tabs(["结构总览", "元数据编辑"])
+
+    with tab_overview:
+        rows = metadata_to_rows(metadata)
+        st.dataframe(
+            pd.DataFrame(rows),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "样本值": st.column_config.TextColumn(width="medium"),
+                "列描述": st.column_config.TextColumn(width="medium"),
+            },
+        )
+
+        fk_rows = []
+        for table, meta in metadata.items():
+            for fk in meta.get("foreign_keys") or []:
+                fk_rows.append({
+                    "表": table,
+                    "列": fk["source_column"],
+                    "引用表": fk["target_table"],
+                    "引用列": fk["target_column"],
+                })
+        if fk_rows:
+            st.markdown("**外键关系（PG 约束）**")
+            st.dataframe(
+                pd.DataFrame(fk_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        pk_rows = [{
+            "表": table,
+            "主键": meta.get("primary_key") or "—",
+            "来源": {
+                "pg_constraint": "PG 约束",
+                "inferred": "自动推断",
+                "manual": "人工确认",
+            }.get(meta.get("primary_key_source"), "—"),
+            "行数": meta.get("row_count", 0),
+            "表描述": meta.get("description") or "",
+        } for table, meta in metadata.items()]
+        st.markdown("**主键与表描述**")
+        st.dataframe(
+            pd.DataFrame(pk_rows),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    with tab_edit:
+        edits: Dict[str, Dict[str, Any]] = {}
+        for table, meta in metadata.items():
+            with st.expander(
+                f"**{table}**（{meta.get('row_count', 0)} 行 · "
+                f"{len(meta.get('columns') or [])} 列）"
+            ):
+                col_desc, col_pk = st.columns([3, 1])
+                with col_desc:
+                    table_desc = st.text_input(
+                        "表描述",
+                        value=str(meta.get("description") or ""),
+                        key=f"smeta_desc_{table}",
+                    )
+                with col_pk:
+                    col_names = [c["name"] for c in (meta.get("columns") or [])]
+                    current_pk = str(meta.get("primary_key") or "")
+                    pk_index = (
+                        col_names.index(current_pk)
+                        if current_pk in col_names else 0
+                    )
+                    table_pk = st.selectbox(
+                        "主键",
+                        options=col_names or ["（无列）"],
+                        index=pk_index if col_names else 0,
+                        key=f"smeta_pk_{table}",
+                    )
+                edits[table] = {
+                    "description": table_desc,
+                    "primary_key": table_pk if col_names else "",
+                    "columns": [],
+                }
+
+                # 列结构直接编辑：列名 / 类型 / 描述（data_editor）
+                col_rows = [{
+                    "列名": c["name"],
+                    "类型": c["kind"],
+                    "列描述": str(c.get("description") or ""),
+                    "_old_name": c["name"],
+                } for c in (meta.get("columns") or [])]
+                if col_rows:
+                    edited = st.data_editor(
+                        pd.DataFrame(col_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        num_rows="fixed",
+                        key=f"smeta_editor_{table}",
+                        column_config={
+                            "列名": st.column_config.TextColumn(
+                                width="medium", required=True,
+                                help="重命名列（保存后同步主键/外键引用与数据列名）",
+                            ),
+                            "类型": st.column_config.SelectboxColumn(
+                                width="small",
+                                options=[
+                                    "text", "integer", "float",
+                                    "boolean", "date", "other",
+                                ],
+                                help="列数据类型",
+                            ),
+                            "列描述": st.column_config.TextColumn(width="large"),
+                            "_old_name": None,
+                        },
+                        disabled=["_old_name"],
+                    )
+                    edits[table]["columns"] = [
+                        {
+                            "name": str(r["列名"]).strip(),
+                            "kind": str(r["类型"]),
+                            "description": str(r["列描述"] or ""),
+                            "_old_name": str(r["_old_name"]),
+                        }
+                        for _, r in edited.iterrows()
+                    ]
+
+                    # 只读统计参考
+                    stats_rows = [{
+                        "列": c["name"],
+                        "空值": c.get("null_count", 0),
+                        "去重": c.get("distinct_count", 0),
+                        "样本": ", ".join(
+                            str(v) for v in (c.get("sample_values") or [])[:2]
+                        ),
+                    } for c in (meta.get("columns") or [])]
+                    with st.expander("列统计（只读）", expanded=False):
+                        st.dataframe(
+                            pd.DataFrame(stats_rows),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+        if st.button("保存元数据", type="primary", key="smeta_save"):
+            try:
+                merged = merge_metadata_edits(metadata, edits)
+                save_source_metadata(SOURCE_METADATA_FILE, merged)
+                st.session_state.source_metadata_v2 = merged
+                # 列名编辑同步到会话数据（建模/映射用新列名）
+                if st.session_state.get("raw_data_v2"):
+                    st.session_state.raw_data_v2 = rename_columns_in_data(
+                        st.session_state.raw_data_v2, merged
+                    )
+                    # 列名变了，表元数据缓存失效
+                    st.session_state.table_meta_v2 = {}
+                    st.session_state.table_meta_fp_v2 = ""
+                # 主键确认结果同步到建模配置
+                for table, meta in merged.items():
+                    if meta.get("primary_key"):
+                        st.session_state.pk_config[table] = meta["primary_key"]
+                st.success("元数据已保存到 ontology_workspace/source_metadata.json。")
+            except Exception as exc:
+                st.error(f"保存失败：{exc}")
 
 
 # ---------------------------------------------------------------------
@@ -3397,6 +3645,117 @@ def _apply_description_edits(ontology: Ontology, spec: OntologyDesignSpec) -> in
     return applied
 
 
+def _render_semantic_enrichment_panel(raw_data: Dict[str, pd.DataFrame]) -> None:
+    """LLM 语义增强：为自动生成的 V5 TBox 补充业务语义（建议 + 人工确认）。"""
+    from ontology_domain.schema_autogen import (
+        autogen_tables_from_table_metas, autogenerate_and_persist,
+    )
+    from ontology_domain.semantic_enrichment import (
+        apply_suggestions, request_suggestions,
+    )
+    from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+
+    schema = st.session_state.get("v5_autogen_schema")
+    if schema is None:
+        return
+
+    with st.expander("LLM 语义增强（TBox）", expanded=False):
+        st.caption(
+            "规则生成的 TBox 语义扁平（类描述/标签/层次不足）。"
+            "LLM 只产出建议，人工确认后合入 V5 Schema；失败不影响规则主流程。"
+        )
+
+        if st.button("生成语义建议", key="enrich_request"):
+            if not api_key:
+                st.error("请先在侧边栏配置 LLM API Key。")
+            else:
+                try:
+                    with st.spinner("LLM 正在分析表结构并生成语义建议…"):
+                        metas = extract_table_metas(
+                            raw_data,
+                            st.session_state.get("source_kinds_v2") or {},
+                            st.session_state.get("pg_column_kinds_v2") or {},
+                        )
+                        tables = autogen_tables_from_table_metas(metas)
+                        client = _make_llm_client(api_key, base_url)
+                        suggestions = request_suggestions(client, model_name, tables)
+                    st.session_state.v5_enrich_suggestions = suggestions
+                except Exception as exc:
+                    st.error(f"语义建议生成失败：{exc}")
+
+        suggestions = st.session_state.get("v5_enrich_suggestions")
+        if not suggestions:
+            return
+        if suggestions.error:
+            st.warning(f"LLM 建议不可用（已降级为规则结果）：{suggestions.error}")
+            return
+
+        st.success(f"已生成 {len(suggestions.tables)} 个业务对象的语义建议。")
+
+        accepted: Dict[str, Dict[str, Any]] = {}
+        for suggestion in suggestions.tables:
+            with st.expander(f"**{suggestion.table}**", expanded=False):
+                c_def, c_label = st.columns(2)
+                with c_def:
+                    take_def = st.checkbox(
+                        "业务定义", value=True, key=f"enr_def_{suggestion.table}"
+                    )
+                with c_label:
+                    take_label = st.checkbox(
+                        "中文标签", value=True, key=f"enr_label_{suggestion.table}"
+                    )
+                if take_def and suggestion.business_definition:
+                    st.markdown(f"定义：{suggestion.business_definition}")
+                if take_label and suggestion.label_zh:
+                    st.markdown(f"标签：{suggestion.label_zh} / {suggestion.label_en}")
+                if suggestion.aliases:
+                    st.markdown(f"别名：{', '.join(suggestion.aliases)}")
+                if suggestion.suggested_category:
+                    st.markdown(f"建议分类：{suggestion.suggested_category}")
+                if suggestion.suggested_parent:
+                    st.markdown(f"建议父类：{suggestion.suggested_parent}")
+
+                col_accepted: Dict[str, bool] = {}
+                if suggestion.columns:
+                    col_rows = []
+                    for col in suggestion.columns:
+                        col_ok = st.checkbox(
+                            col.column, value=True,
+                            key=f"enr_col_{suggestion.table}_{col.column}",
+                        )
+                        col_accepted[col.column] = col_ok
+                        col_rows.append({
+                            "列": col.column,
+                            "建议描述": col.description,
+                            "枚举值": ", ".join(str(v) for v in col.enum_values[:5]),
+                            "采纳": "是" if col_ok else "否",
+                        })
+                    st.dataframe(
+                        pd.DataFrame(col_rows),
+                        use_container_width=True, hide_index=True,
+                    )
+                accepted[suggestion.table] = {
+                    "definition": take_def,
+                    "label": take_label,
+                    "aliases": True,
+                    "category": True,
+                    "columns": col_accepted,
+                }
+
+        if st.button("确认并合入 V5 Schema", type="primary", key="enrich_apply"):
+            try:
+                modified = apply_suggestions(schema, suggestions, accepted_tables=accepted)
+                if modified:
+                    repository = SQLiteOntologyRepository()
+                    repository.save_schema(schema)
+                    st.session_state.v5_autogen_schema = schema
+                    st.success(f"已合入 {modified} 个业务对象的语义增强。")
+                else:
+                    st.info("没有可合入的建议。")
+            except Exception as exc:
+                st.error(f"合入失败：{exc}")
+
+
 def _render_design_studio(raw_data: Dict[str, pd.DataFrame], *, expanded: bool) -> None:
     """业务对象设计工作台：元数据 → 类型/关系设计 → 按设计生成本体。"""
     with st.expander("业务对象设计", expanded=expanded):
@@ -3408,6 +3767,7 @@ def _render_design_studio(raw_data: Dict[str, pd.DataFrame], *, expanded: bool) 
         spec = _ensure_design_spec(raw_data)
 
         _render_metadata_panel(raw_data)
+        _render_semantic_enrichment_panel(raw_data)
         _render_type_designs(spec, raw_data, metas)
         _render_fk_candidates(spec, raw_data, metas)
         _render_link_designs(spec, raw_data)
@@ -4258,6 +4618,14 @@ def render_versions() -> None:
 
     st.subheader("版本管理")
 
+    # ---- 虚拟模式提示 ----
+    if ontology is not None and getattr(ontology, "virtual_source", None) is not None:
+        st.info(
+            "当前为虚拟模式（OBDA）：虚拟本体不支持快照序列化，"
+            "无法创建版本快照。请在数据源页改用「加载选中表并自动生成本体」。"
+        )
+        ontology = None
+
     # ---- 从当前会话创建版本 ----
     if ontology is not None:
         with st.expander("从当前会话创建版本", expanded=True):
@@ -4275,6 +4643,39 @@ def render_versions() -> None:
 
     # ---- 版本列表 ----
     versions = list_versions()
+
+    # ---- V5 版本与发布（SQLite 持久化轨道） ----
+    v5_stats = _v5_pipeline_stats()
+    if v5_stats["schema_versions"] > 0:
+        st.subheader("V5 TBox 版本（映射工作台 / 知识图谱工作台）")
+        try:
+            from ontology_domain.schema_autogen import legacy_ontology_id
+            from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+
+            repository = SQLiteOntologyRepository()
+            ontology_id = legacy_ontology_id()
+            v5_versions = repository.list_schema_versions(ontology_id)
+            releases = {int(r["ontology_version"]) for r in repository.list_releases(ontology_id)}
+            v5_rows = []
+            for row in sorted(v5_versions, key=lambda r: int(r["version"]), reverse=True):
+                version = int(row["version"])
+                runs = repository.list_mapping_runs(ontology_id, version, limit=1)
+                v5_rows.append({
+                    "版本": f"v{version}",
+                    "创建时间": (row.get("created_at") or "")[:19].replace("T", " "),
+                    "发布": "已发布" if version in releases else "—",
+                    "映射运行": "有" if runs else "—",
+                })
+            st.dataframe(pd.DataFrame(v5_rows), use_container_width=True, hide_index=True)
+            st.caption(
+                f"共 {v5_stats['schema_versions']} 个 TBox 版本 · "
+                f"{v5_stats['releases']} 个发布 · "
+                f"{v5_stats['instances']} 个物化实例。"
+                "V5 版本由映射工作台/知识图谱工作台自动管理。"
+            )
+        except Exception as exc:
+            st.warning(f"V5 版本读取失败：{exc}")
+
     if not versions:
         st.info("尚无版本。生成本体后可在上方创建第一个版本。")
         return

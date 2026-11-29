@@ -44,7 +44,15 @@ def _initialize_schema(legacy_ontology: Any, raw_data: Dict[str, Any], repositor
             st.session_state.v5_mapping_source_changed = True
         st.session_state.v5_mapping_source_fingerprint = fingerprint
         return current
-    current = load_latest_schema(legacy_ontology, repository)
+    # 优先消费 autogen 轨道（LLM 语义增强 / Ontosphere 回写的 TBox），
+    # 让语义层成果直接流入映射配置；无 autogen 时回退到 legacy 派生。
+    autogen = st.session_state.get("v5_autogen_schema")
+    if autogen is not None and autogen.object_types:
+        current = autogen
+        st.session_state.v5_mapping_schema_source = "autogen"
+    else:
+        current = load_latest_schema(legacy_ontology, repository)
+        st.session_state.v5_mapping_schema_source = "legacy"
     current.metadata.setdefault("source_schema_fingerprint", fingerprint)
     st.session_state.v5_mapping_schema = current
     st.session_state.v5_mapping_source_fingerprint = fingerprint
@@ -59,6 +67,12 @@ def render_mapping_workbench() -> None:
 
     legacy_ontology = st.session_state.get("ontology_v2")
     raw_data = st.session_state.get("raw_data_v2") or {}
+    if legacy_ontology is not None and getattr(legacy_ontology, "virtual_source", None) is not None:
+        st.info(
+            "当前为虚拟模式（OBDA）：映射工作台需要物化数据源来配置字段映射与 Join，"
+            "暂不支持虚拟模式。请在数据源页改用「加载选中表并自动生成本体」。"
+        )
+        return
     if legacy_ontology is None or not raw_data:
         st.info("请先在「数据源」加载数据，并在「本体建模」生成本体。")
         return
@@ -78,6 +92,12 @@ def render_mapping_workbench() -> None:
     metric_cols[1].metric("业务对象", len(schema.object_types))
     metric_cols[2].metric("属性", len(schema.properties))
     metric_cols[3].metric("关系", len(schema.relationships))
+    schema_source = st.session_state.get("v5_mapping_schema_source") or "legacy"
+    if schema_source == "autogen":
+        st.caption(
+            f"当前 Schema 来自自动生成轨道（v{schema.version}，含 LLM 语义增强 / "
+            "Ontosphere 精炼回写成果）。"
+        )
     if st.session_state.get("v5_mapping_source_changed"):
         st.warning("检测到数据源结构发生变化。已保留已保存的 V5 Schema 和映射契约；请逐项检查源字段与 Join Key 后再执行。")
 

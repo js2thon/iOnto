@@ -16,6 +16,10 @@ from .edit_plan import (
     EditPlan, EditPlanError, apply_edit_plan, parse_edit_plan,
     validate_edit_plan,
 )
+from .semantic_enrichment import (
+    ColumnSuggestion, EnhancementSuggestions, TableSuggestion,
+    apply_suggestions, request_suggestions,
+)
 
 __all__ = [
     "SCHEMA_VERSION", "Constraint", "Identity", "MappingContract", "ObjectType",
@@ -28,4 +32,6 @@ __all__ = [
     "project_schema", "run_shacl_validation",
     "EditPlan", "EditPlanError", "apply_edit_plan", "parse_edit_plan",
     "validate_edit_plan",
+    "ColumnSuggestion", "EnhancementSuggestions", "TableSuggestion",
+    "apply_suggestions", "request_suggestions",
 ]
