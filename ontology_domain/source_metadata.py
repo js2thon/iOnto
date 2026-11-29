@@ -143,7 +143,8 @@ def validate_source_metadata(metadata: Dict[str, Dict[str, Any]]) -> Dict[str, A
             target_col = str(fk.get("target_column") or "")
             if source_col not in names: errors.append(f"{table_name}: FK source column {source_col!r} does not exist")
             target = metadata.get(target_table)
-            if target is None: errors.append(f"{table_name}: FK target table {target_table!r} does not exist")
+            if target is None:
+                warnings.append(f"{table_name}: FK target table {target_table!r} is not in the selected source snapshot")
             elif target_col not in {str(col.get("name") or "") for col in target.get("columns") or [] if isinstance(col, dict)}:
                 errors.append(f"{table_name}: FK target column {target_table}.{target_col} does not exist")
     return {"valid": not errors, "errors": errors, "warnings": warnings, "table_count": len(metadata), "column_count": column_count}
