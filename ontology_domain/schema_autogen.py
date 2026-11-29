@@ -94,6 +94,8 @@ class AutogenTable:
     source_kind: str = ""
     source_id: str = "default"
     row_count: int = 0
+    business_object_key: str = ""
+    business_object_name: str = ""
 
 
 def stable_id(kind: str, *parts: str) -> str:
@@ -271,6 +273,8 @@ def source_metadata_to_autogen_tables(
             source_kind=str(meta.get("source_kind") or ""),
             source_id=str(meta.get("source_id") or "default"),
             row_count=int(meta.get("row_count") or 0),
+            business_object_key=str(meta.get("business_object_key") or ""),
+            business_object_name=str(meta.get("business_object_name") or ""),
         )
     return tables
 
