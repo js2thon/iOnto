@@ -202,3 +202,16 @@ V5.1 SQLite repository 的 API 和发布门禁见 [V5 Domain Model 文档](docs/
 - 主键推断遇到分数相近的候选时不再静默选择；关联表识别要求更强的复合主键/FK 证据，降低真实业务对象被误删为中间表的风险。
 - 元数据编辑会保留 SQL 类型，并同步更新被重命名字段的 FK target_column 与复合主键定义。
 - 回归测试：`python -m unittest discover -s tests -p test_source_metadata_quality.py -v`。
+
+
+### V5.4 第二阶段：业务对象自动发现（候选层）
+
+在规范化的 `AutogenTable` 上增加业务对象发现层：
+- 支持显式 `business_object_key` / `business_object_name`，相同业务键的数据表形成一个待审核业务对象候选，并保留来源系统、源表、字段与身份键证据。
+- 字段按规范化名称聚合为属性候选，记录每个源字段的来源、类型和描述；不丢失字段级 lineage。
+- 基于业务对象名称、表名和身份字段重叠生成跨表/跨源融合建议；启发式建议一律 `pending_review`，不会自动合并。
+- FK 约束生成关系候选，保留约束名/规则和置信度。
+- Pipeline 返回 `business_object_discovery` 结果，并将发现摘要写入 Schema metadata。
+
+重要边界：本阶段只生成候选与证据，不直接合并既有 TBox ObjectType，不自动改变稳定 ID，也不创建/发布 Mapping Contract。显式业务键的分组仍须经过审核后才能进入 TBox 投影。测试：
+`python -m unittest discover -s tests -p test_business_object_discovery.py -v`。
