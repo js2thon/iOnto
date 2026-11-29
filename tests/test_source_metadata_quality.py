@@ -2,10 +2,12 @@
 import unittest
 
 from ontology_domain.source_metadata import (
+    merge_metadata_edits,
     source_metadata_fingerprint,
     validate_source_metadata,
 )
 from ontology_domain.schema_autogen import AutogenColumn, AutogenTable, pick_primary_key
+from ontology_domain.tbox_pipeline import run_tbox_pipeline
 
 
 class SourceMetadataQualityTests(unittest.TestCase):
@@ -84,6 +86,42 @@ class SourceMetadataQualityTests(unittest.TestCase):
             {"name": "email", "kind": "text"}
         ]
         self.assertNotEqual(first, source_metadata_fingerprint(changed))
+
+
+    def test_pipeline_blocks_invalid_metadata(self):
+        broken = {"items": {"columns": [{"name": "id"}], "primary_key": "missing"}}
+        with self.assertRaisesRegex(ValueError, "Invalid source metadata"):
+            run_tbox_pipeline(source_metadata=broken)
+
+    def test_column_rename_preserves_type_and_updates_fk_target(self):
+        base = {
+            "departments": {
+                "primary_key": "id",
+                "primary_key_columns": ["id", "tenant_id"],
+                "columns": [
+                    {"name": "id", "kind": "integer", "sql_type": "bigint"},
+                    {"name": "tenant_id", "kind": "integer", "sql_type": "integer"},
+                ],
+                "foreign_keys": [],
+            },
+            "employees": {
+                "columns": [{"name": "dept_id", "kind": "integer"}],
+                "foreign_keys": [
+                    {"source_column": "dept_id", "target_table": "departments", "target_column": "id"}
+                ],
+            },
+        }
+        merged = merge_metadata_edits(base, {
+            "departments": {
+                "columns": [
+                    {"_old_name": "id", "name": "department_id", "kind": "integer"},
+                    {"_old_name": "tenant_id", "name": "tenant_id", "kind": "integer"},
+                ]
+            }
+        })
+        self.assertEqual(merged["departments"]["columns"][0]["sql_type"], "bigint")
+        self.assertEqual(merged["departments"]["primary_key_columns"], ["department_id", "tenant_id"])
+        self.assertEqual(merged["employees"]["foreign_keys"][0]["target_column"], "department_id")
 
     def test_ambiguous_pk_is_not_guessed(self):
         table = AutogenTable(
