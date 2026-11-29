@@ -225,8 +225,12 @@ def source_metadata_to_autogen_tables(
                 sample_values=list(col.get("sample_values") or [])[:10],
                 sql_type=str(col.get("sql_type") or col.get("udt_name") or ""),
             ))
-        pk = str(meta.get("primary_key") or "") or None
-        pk_cols = meta.get("primary_key_columns") or []
+        pk_source = str(meta.get("primary_key_source") or "")
+        inferred_pk = pk_source == "inferred"
+        # Profile-derived PK hints must pass the scorer again; do not promote them
+        # to declared constraints and bypass ambiguity handling.
+        pk = (str(meta.get("primary_key") or "") or None) if not inferred_pk else None
+        pk_cols = (meta.get("primary_key_columns") or []) if not inferred_pk else []
         if isinstance(pk_cols, str):
             pk_cols = [pk_cols]
         pk_cols = [str(c) for c in pk_cols if c]
@@ -262,7 +266,7 @@ def source_metadata_to_autogen_tables(
             description=str(meta.get("description") or ""),
             primary_key=pk,
             primary_key_columns=pk_cols,
-            primary_key_source=str(meta.get("primary_key_source") or ""),
+            primary_key_source=pk_source if not inferred_pk else "",
             foreign_keys=foreign_keys,
             source_kind=str(meta.get("source_kind") or ""),
             source_id=str(meta.get("source_id") or "default"),
