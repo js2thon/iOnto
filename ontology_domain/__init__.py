@@ -7,6 +7,15 @@ from .legacy_adapter import legacy_snapshot_to_v5
 from .instances import FieldLineage, OntologyInstance, RelationshipLineage, SourceLineage, SourceRecordRef
 from .mapping_engine import MappingExecutionError, apply_transform, execute_mapping
 from .sqlite_repository import RepositoryError, SQLiteOntologyRepository
+from .rdf_projection import (
+    INFERRED_GRAPH_IRI, ProjectionContext, ProjectionError,
+    build_shacl_shapes, export_trig, export_turtle, project_instances,
+    project_schema, run_shacl_validation,
+)
+from .edit_plan import (
+    EditPlan, EditPlanError, apply_edit_plan, parse_edit_plan,
+    validate_edit_plan,
+)
 
 __all__ = [
     "SCHEMA_VERSION", "Constraint", "Identity", "MappingContract", "ObjectType",
@@ -14,4 +23,9 @@ __all__ = [
     "legacy_snapshot_to_v5", "FieldLineage", "OntologyInstance", "SourceLineage",
     "SourceRecordRef", "RelationshipLineage", "MappingExecutionError", "apply_transform", "execute_mapping",
     "RepositoryError", "SQLiteOntologyRepository",
+    "INFERRED_GRAPH_IRI", "ProjectionContext", "ProjectionError",
+    "build_shacl_shapes", "export_trig", "export_turtle", "project_instances",
+    "project_schema", "run_shacl_validation",
+    "EditPlan", "EditPlanError", "apply_edit_plan", "parse_edit_plan",
+    "validate_edit_plan",
 ]

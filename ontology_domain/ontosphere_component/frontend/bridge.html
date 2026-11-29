@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>iOnto BroadcastChannel Bridge</title>
+</head>
+<body>
+<script>
+  // Same-origin BroadcastChannel bridge for the iOnto canvas component.
+  //
+  // This document is served by the canvas server from the SAME origin as
+  // the ontosphere app, so it can join BroadcastChannel("ontosphere-relay-v1")
+  // — the channel the app always listens on. The Streamlit component page
+  // (different origin) cannot.
+  //
+  // Security: every message relayed outward carries the per-session nonce;
+  // the component page validates event.source === this iframe plus the
+  // nonce before trusting anything.
+  (function () {
+    var params = new URLSearchParams(window.location.search);
+    var nonce = params.get("nonce") || "";
+    var parentWindow = window.parent;
+
+    var channel = new BroadcastChannel("ontosphere-relay-v1");
+    var ready = false;
+
+    // Announce ourselves; the app answers with vg-ready.
+    channel.postMessage({ type: "vg-ping" });
+
+    // Capture canvas edits by polling getGraphState over the app's own
+    // relay protocol. The app always listens on this BroadcastChannel and
+    // answers vg-call with vg-result; user canvas edits (drag-create
+    // node/link, property editor) land in the store that getGraphState
+    // reads. The iOnto host diffs consecutive states in Python.
+    var stateTimer = null;
+    function requestGraphState() {
+      channel.postMessage({
+        type: "vg-call",
+        tool: "getGraphState",
+        params: {},
+        requestId: "ionto-state-" + Date.now(),
+      });
+    }
+
+    var lastState = null;
+    channel.onmessage = function (event) {
+      var data = event.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type === "vg-ready") {
+        ready = true;
+        relay({ type: "ionto:bridge-ready", nonce: nonce });
+        if (!stateTimer) {
+          stateTimer = setInterval(requestGraphState, 2000);
+          requestGraphState();
+        }
+        return;
+      }
+      if (data.type === "vg-result") {
+        if (typeof data.requestId === "string" && data.requestId.indexOf("ionto-state-") === 0) {
+          if (data.result && data.result.success && data.result.data) {
+            var state = data.result.data;
+            var serialized = JSON.stringify(state);
+            if (serialized !== lastState) {
+              lastState = serialized;
+              postState(state);
+            }
+          }
+          return;
+        }
+        relay({
+          type: "ionto:tool-result",
+          nonce: nonce,
+          requestId: data.requestId,
+          result: data.result,
+        });
+        return;
+      }
+      // vg-ping heartbeats from the app: ignore.
+    };
+
+    function postState(state) {
+      try {
+        fetch("/ionto/edits?nonce=" + encodeURIComponent(nonce), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tool: "graphState", params: state }),
+        }).catch(function () { /* capture is best-effort */ });
+      } catch (_) { /* ignore */ }
+    }
+
+    function relay(message) {
+      if (parentWindow && parentWindow !== window) {
+        parentWindow.postMessage(message, "*");
+      }
+    }
+
+    window.addEventListener("message", function (event) {
+      var data = event.data;
+      if (!data || typeof data !== "object") return;
+      if (data.type !== "ionto:call") return;
+      if (data.nonce !== nonce) return;
+      // Forward onto the BroadcastChannel in the app's expected shape.
+      channel.postMessage({
+        type: "vg-call",
+        tool: data.tool,
+        params: data.params || {},
+        requestId: data.requestId,
+      });
+    });
+  })();
+</script>
+</body>
+</html>

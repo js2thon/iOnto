@@ -55,13 +55,12 @@ def _initialize_schema(legacy_ontology: Any, raw_data: Dict[str, Any], repositor
 
 
 def render_mapping_workbench() -> None:
-    st.subheader("🧩 V5.1 映射工作台")
-    st.caption("源字段 → 本体属性 / 关系 Join → 预览模拟 → 人工审核 → 确定性执行 → 发布")
+    st.subheader("映射工作台")
 
     legacy_ontology = st.session_state.get("ontology_v2")
     raw_data = st.session_state.get("raw_data_v2") or {}
     if legacy_ontology is None or not raw_data:
-        st.info("请先在「数据源」加载 CSV / Excel / PostgreSQL 数据，并在「本体建模」生成业务对象本体。")
+        st.info("请先在「数据源」加载数据，并在「本体建模」生成本体。")
         return
 
     repository = SQLiteOntologyRepository()
@@ -79,7 +78,6 @@ def render_mapping_workbench() -> None:
     metric_cols[1].metric("业务对象", len(schema.object_types))
     metric_cols[2].metric("属性", len(schema.properties))
     metric_cols[3].metric("关系", len(schema.relationships))
-    st.caption(f"数据源结构指纹：{fingerprint[:24]}… · SQLite：ontology_workspace/v5_ontology.db")
     if st.session_state.get("v5_mapping_source_changed"):
         st.warning("检测到数据源结构发生变化。已保留已保存的 V5 Schema 和映射契约；请逐项检查源字段与 Join Key 后再执行。")
 
@@ -109,7 +107,6 @@ def render_mapping_workbench() -> None:
                 selections = {}
                 transforms = {}
                 target_types = {}
-                st.caption("同名字段仅作为界面默认建议；保存后仍是待审核契约，不会自动批准。")
                 for prop_id in obj.property_ids:
                     prop = schema.properties[prop_id]
                     existing = schema.mapping_contracts.get(f"map:property:{prop_id}")
@@ -141,7 +138,7 @@ def render_mapping_workbench() -> None:
                             index=["string", "integer", "decimal", "number", "boolean", "date", "datetime", "enum", "json"].index(prop.data_type) if prop.data_type in ["string", "integer", "decimal", "number", "boolean", "date", "datetime", "enum", "json"] else 0,
                             key=f"v51_type_{object_id}_{prop_id}",
                         )
-                submitted = st.form_submit_button("保存为待审核映射")
+                submitted = st.form_submit_button("保存映射草稿")
             if submitted:
                 try:
                     editable = next_editable_version(schema, repository)
@@ -175,7 +172,7 @@ def render_mapping_workbench() -> None:
                         editable.mapping_contracts[contract.id] = contract
                     repository.save_schema(editable)
                     st.session_state.v5_mapping_schema = editable
-                    st.success("映射草稿已保存，状态为 pending/draft，尚未参与正式执行。")
+                    st.success("映射草稿已保存（待审核，尚未参与正式执行）。")
                     st.rerun()
                 except Exception as exc:
                     st.error(f"保存映射失败：{exc}")
@@ -297,7 +294,7 @@ def render_mapping_workbench() -> None:
             st.divider()
             c1, c2 = st.columns(2)
             with c1:
-                if st.button("🧪 模拟预览（不改变审核状态）", key="v51_preview"):
+                if st.button("执行预览", key="v51_preview"):
                     try:
                         preview = preview_mapping(schema, raw_data)
                         st.session_state.v5_mapping_preview = preview
@@ -305,7 +302,7 @@ def render_mapping_workbench() -> None:
                         st.error(f"预览失败：{exc}")
             with c2:
                 approved = [item for item in contracts if item.review_status == "approved" and item.status in {"active", "released"}]
-                if st.button("▶ 执行已批准映射并持久化", type="primary", disabled=not approved, key="v51_execute"):
+                if st.button("正式执行", type="primary", disabled=not approved, key="v51_execute"):
                     try:
                         editable = next_editable_version(schema, repository)
                         outcome = execute_and_persist(editable, raw_data, repository)
@@ -330,7 +327,7 @@ def render_mapping_workbench() -> None:
                     st.error("数据质量错误")
                     st.dataframe(pd.DataFrame(preview["errors"]), use_container_width=True)
 
-        if st.button("📦 发布当前本体版本", key="v51_publish"):
+        if st.button("发布版本", key="v51_publish"):
             try:
                 repository.save_schema(schema)
                 release = repository.publish_release(schema)

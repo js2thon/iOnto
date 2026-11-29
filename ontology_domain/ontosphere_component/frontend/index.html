@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>iOnto Canvas Bridge</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0d1117; }
+    #canvas-frame { width: 100%; height: 100%; border: 0; display: block; }
+    #status {
+      position: absolute; top: 8px; right: 12px; z-index: 10;
+      font: 12px/1.4 monospace; color: #8b949e; background: rgba(13,17,23,.85);
+      border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px;
+      pointer-events: none;
+    }
+    #status.ok { color: #3fb950; border-color: #238636; }
+    #status.err { color: #f85149; border-color: #da3633; }
+  </style>
+</head>
+<body>
+  <div id="status">canvas: starting…</div>
+  <iframe id="canvas-frame" title="ontosphere"></iframe>
+  <script>
+    // iOnto canvas bridge.
+    //
+    // Layout: Streamlit component iframe (this page, srcdoc origin)
+    //   -> ontosphere iframe (http://127.0.0.1:PORT, real origin)
+    //
+    // Communication with ontosphere uses its built-in relay protocol over
+    // BroadcastChannel("ontosphere-relay-v1"). BroadcastChannel is
+    // same-origin only, so this page cannot join the channel directly.
+    // Instead we load a tiny same-origin bridge document (bridge.html,
+    // served by the canvas server) in a hidden iframe; that document joins
+    // the BroadcastChannel and relays vg-call/vg-result to us via
+    // postMessage. We validate event.source and the per-session nonce.
+    (function () {
+      // When inlined by st.components.v1.html (srcdoc), URL search params
+      // are absent; the host injects window.__IONTO_PARAMS__ instead.
+      var params = new URLSearchParams(
+        window.__IONTO_PARAMS__ || window.location.search
+      );
+      var canvasUrl = params.get("canvasUrl") || "";
+      var nonce = params.get("nonce") || "";
+      var allowedOrigin = params.get("origin") || "";
+      var statusEl = document.getElementById("status");
+      var frame = document.getElementById("canvas-frame");
+
+      function setStatus(text, cls) {
+        statusEl.textContent = text;
+        statusEl.className = cls || "";
+      }
+
+      if (!canvasUrl || !nonce || !allowedOrigin) {
+        setStatus("bridge: missing parameters", "err");
+        return;
+      }
+
+      // Streamlit component API (loaded by the parent via the component
+      // template; when absent we degrade to console logging only).
+      var streamlitApi = window.parent !== window ? null : null;
+
+      frame.src = canvasUrl;
+
+      // Hidden same-origin bridge iframe for BroadcastChannel access.
+      var bridge = document.createElement("iframe");
+      bridge.style.display = "none";
+      bridge.src = allowedOrigin + "/bridge.html?nonce=" + encodeURIComponent(nonce);
+      document.body.appendChild(bridge);
+
+      var pending = {};
+
+      window.addEventListener("message", function (event) {
+        // Only accept messages from our hidden bridge iframe.
+        if (event.source !== bridge.contentWindow) return;
+        if (event.origin !== allowedOrigin) return;
+        var data = event.data;
+        if (!data || typeof data !== "object") return;
+        if (data.nonce !== nonce) return;
+
+        if (data.type === "ionto:bridge-ready") {
+          setStatus("canvas: connected", "ok");
+          sendToStreamlit({ type: "bridge-ready" });
+          return;
+        }
+        if (data.type === "ionto:graph-state") {
+          sendToStreamlit({ type: "graph-state", state: data.state });
+          return;
+        }
+        if (data.type === "ionto:tool-result") {
+          var entry = pending[data.requestId];
+          if (entry) { delete pending[data.requestId]; }
+          sendToStreamlit({
+            type: "tool-result",
+            requestId: data.requestId,
+            tool: data.tool,
+            result: data.result,
+          });
+          return;
+        }
+      });
+
+      function sendToStreamlit(value) {
+        // Streamlit custom component protocol: post to the parent window
+        // with the special streamlit message type.
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({
+            type: "streamlit:componentValue",
+            value: value,
+            key: params.get("key") || "ionto_canvas",
+          }, "*");
+        }
+      }
+
+      // Expose a control channel: the Streamlit host can inject commands
+      // by re-rendering with a `command` query parameter.
+      var lastCommand = null;
+      function pollCommand() {
+        var cmd = params.get("command");
+        if (cmd && cmd !== lastCommand) {
+          lastCommand = cmd;
+          try {
+            var parsed = JSON.parse(cmd);
+            if (parsed.action === "callTool") {
+              var requestId = "req-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+              pending[requestId] = parsed.tool;
+              bridge.contentWindow.postMessage({
+                type: "ionto:call",
+                nonce: nonce,
+                requestId: requestId,
+                tool: parsed.tool,
+                params: parsed.params || {},
+              }, allowedOrigin);
+            }
+          } catch (e) { /* ignore malformed commands */ }
+        }
+      }
+      setInterval(pollCommand, 500);
+    })();
+  </script>
+</body>
+</html>

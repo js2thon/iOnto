@@ -46,6 +46,14 @@ import pandas as pd
 import streamlit as st
 from ontology_query_pipeline import execute_query_pipeline
 from ontology_domain.mapping_workbench_ui import render_mapping_workbench
+from ontology_domain.graph_workbench_ui import render_graph_workbench
+from obda import (
+    PostgresVirtualSource,
+    RegisteredSource,
+    SourceConnection,
+    SourceRegistry,
+    VirtualOntologyAdapter,
+)
 from pyvis.network import Network
 from rdflib import Graph, Literal, Namespace, OWL, RDF, RDFS, URIRef
 
@@ -68,53 +76,112 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-.stApp { background-color: #f5f5f5; color: #1f1f1f; }
-h1, h2, h3, h4 { color: #1a1a1a !important; }
-p, li, span, label, .stMarkdown { color: #3d3d3d; }
+:root {
+    --ionto-bg: #fafafa;
+    --ionto-surface: #ffffff;
+    --ionto-text: #181818;
+    --ionto-text-muted: #6A6A6A;
+    --ionto-border: #e8e8e8;
+    --ionto-border-strong: #e0e0e0;
+    --ionto-radius-s: 8px;
+    --ionto-radius-m: 12px;
+}
+
+/* ---- 布局与留白（约 1.5 倍常规 Streamlit） ---- */
+.stApp { background-color: #fafafa; color: #181818; }
+.block-container { padding-top: 3rem; padding-bottom: 4rem; max-width: 1200px; }
+.stApp, .stMarkdown, p, li, span, label {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+        "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+/* ---- 文字层级：标题更粗更深，正文更浅 ---- */
+h1 { color: #181818 !important; font-size: 24px !important; font-weight: 700 !important; }
+h2, h3 { color: #181818 !important; font-size: 18px !important; font-weight: 600 !important; }
+h4 { color: #181818 !important; font-size: 16px !important; font-weight: 600 !important; }
+p, li, span, label, .stMarkdown { color: #3d3d3d; font-size: 15px; }
+.stCaption, [data-testid="stCaptionContainer"] p,
+p[data-testid="stCaption"] {
+    color: #6A6A6A !important; font-size: 13px !important;
+}
+
+/* ---- 侧边栏 ---- */
 section[data-testid="stSidebar"] {
-    background-color: #ffffff; border-right: 1px solid #e0e0e0;
+    background-color: #ffffff; border-right: 1px solid #e8e8e8;
 }
+section[data-testid="stSidebar"] .block-container { padding-top: 2rem; }
 section[data-testid="stSidebar"] label,
-section[data-testid="stSidebar"] p { color: #2e2e2e !important; }
+section[data-testid="stSidebar"] p { color: #181818 !important; }
+section[data-testid="stSidebar"] h2 { font-size: 16px !important; }
+
+/* ---- 输入控件 ---- */
 .stTextInput input, .stNumberInput input, .stTextArea textarea {
-    background-color: #ffffff; color: #1f1f1f !important;
-    border: 1px solid #d6d6d6; border-radius: 6px;
+    background-color: #ffffff; color: #181818 !important;
+    border: 1px solid #e0e0e0; border-radius: 8px;
 }
+.stTextInput input:focus, .stNumberInput input:focus, .stTextArea textarea:focus {
+    border-color: #181818 !important; box-shadow: none !important;
+}
+
+/* ---- 按钮：主操作黑底白字（唯一强调色），次要白底描边 ---- */
 .stButton button, [data-testid="stBaseButton-secondary"],
 [data-testid="stDownloadButton"] button {
-    background: #ffffff !important; color: #1f1f1f !important;
-    border: 1px solid #d6d6d6 !important; border-radius: 6px !important;
-    font-weight: 600;
+    background: #ffffff !important; color: #181818 !important;
+    border: 1px solid #e0e0e0 !important; border-radius: 8px !important;
+    font-weight: 500; padding: 0.4rem 1rem;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 .stButton button:hover, [data-testid="stBaseButton-secondary"]:hover,
 [data-testid="stDownloadButton"] button:hover {
-    background: #ececec !important; border-color: #bfbfbf !important;
+    background: #f5f5f5 !important; border-color: #c8c8c8 !important;
 }
 .stButton button[kind="primary"], [data-testid="stBaseButton-primary"] {
-    background: #f0f0f0 !important; color: #1f1f1f !important;
-    border: 1px solid #bfbfbf !important; border-radius: 6px !important;
-    font-weight: 600;
+    background: #181818 !important; color: #ffffff !important;
+    border: 1px solid #181818 !important; border-radius: 8px !important;
+    font-weight: 600; padding: 0.4rem 1rem;
 }
 .stButton button[kind="primary"]:hover,
 [data-testid="stBaseButton-primary"]:hover {
-    background: #e0e0e0 !important; border-color: #a8a8a8 !important;
+    background: #333333 !important; border-color: #333333 !important;
 }
+
+/* ---- Tabs：扁平、无底色块 ---- */
 .stTabs [data-baseweb="tab"] {
-    background-color: #ececec !important; color: #525252 !important;
-    border-radius: 6px 6px 0 0;
+    background-color: transparent !important; color: #6A6A6A !important;
+    border-radius: 8px 8px 0 0; font-weight: 500;
 }
 .stTabs [data-baseweb="tab"]:hover {
-    background-color: #e0e0e0 !important; color: #3d3d3d !important;
+    background-color: #f0f0f0 !important; color: #181818 !important;
 }
-.stTabs [data-baseweb="tab-highlight"] {
-    background-color: #4d4d4d !important;
-}
-.stTabs [data-baseweb="tab-border"] {
-    background-color: #4d4d4d !important;
-}
+.stTabs [data-baseweb="tab-highlight"] { background-color: #181818 !important; }
+.stTabs [data-baseweb="tab-border"] { background-color: #181818 !important; }
 .stTabs [aria-selected="true"] {
-    background-color: #2b2b2b !important; color: #ffffff !important;
+    background-color: transparent !important; color: #181818 !important;
+    font-weight: 600;
 }
+
+/* ---- Expander / 容器：白底、12px 圆角、细边框 ---- */
+[data-testid="stExpander"] {
+    background-color: #ffffff; border: 1px solid #e8e8e8;
+    border-radius: 12px; overflow: hidden;
+}
+[data-testid="stExpanderDetails"] { border: none !important; }
+
+/* ---- Metric：去边框、留白加大 ---- */
+[data-testid="stMetric"] {
+    background-color: #ffffff; border: 1px solid #e8e8e8;
+    border-radius: 12px; padding: 16px 20px;
+}
+[data-testid="stMetricLabel"] p { color: #6A6A6A !important; font-size: 13px !important; }
+[data-testid="stMetricValue"] { color: #181818 !important; font-weight: 600 !important; }
+
+/* ---- 提示条：收敛为浅色细边框样式 ---- */
+[data-testid="stAlert"] { border-radius: 12px; }
+[data-testid="stAlert"] p { font-size: 14px; }
+
+/* ---- 数据表格 ---- */
+[data-testid="stDataFrame"] { border-radius: 12px; overflow: hidden; }
+
 footer { visibility: hidden; }
 </style>
 """,
@@ -125,751 +192,34 @@ footer { visibility: hidden; }
 # ---------------------------------------------------------------------
 # 工具函数
 # ---------------------------------------------------------------------
-def json_safe(value: Any) -> Any:
-    """将 Pandas / NumPy 类型转换为可 JSON 序列化类型。"""
-    if value is None:
-        return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
-    if hasattr(value, "item"):
-        try:
-            return value.item()
-        except Exception:
-            pass
-    if isinstance(value, (pd.Timestamp, datetime)):
-        return value.isoformat()
-    if isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)
+# 建模内核已抽取到 ontology_modeling.py（可独立测试，无 Streamlit 依赖）
+from ontology_modeling import (  # noqa: F401
+    AutoOntologyBuilder,
+    ColumnMeta,
+    FkCandidate,
+    Ontology,
+    OntologyDesignSpec,
+    PANDAS_KIND_MAP,
+    PrimaryKeyCandidate,
+    PropertyDesign,
+    TableMeta,
+    TypeDesign,
+    LinkDesign,
+    detect_fk_candidates,
+    extract_table_meta,
+    extract_table_metas,
+    json_safe,
+    make_node_id,
+    primary_key_candidates,
+    preview_ontology_from_spec,
+    safe_records,
+    score_fk_candidates,
+    spec_from_ontology,
+    validate_design,
+)
+from ontology_visualization import create_ontology_graph
 
 
-def safe_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
-    return [
-        {str(k): json_safe(v) for k, v in row.items()}
-        for row in df.to_dict(orient="records")
-    ]
-
-
-def make_node_id(type_name: str, pk: Any) -> str:
-    return f"{type_name}:{pk}"
-
-
-# ---------------------------------------------------------------------
-# 本体数据模型
-# ---------------------------------------------------------------------
-class Ontology:
-    def __init__(self) -> None:
-        self.object_types: Dict[str, Dict[str, Any]] = {}
-        self.objects: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        self.links = nx.MultiDiGraph()
-        self.link_types: Dict[str, Dict[str, Any]] = {}
-        self.data_mapping: Dict[str, Dict[str, Any]] = {}
-        self.actions_log: List[Dict[str, Any]] = []
-
-    def add_object_type(
-        self,
-        name: str,
-        primary_key: str,
-        properties: List[str],
-        description: str = "",
-    ) -> None:
-        self.object_types[name] = {
-            "primary_key": primary_key,
-            "properties": list(properties),
-            "description": description,
-        }
-        self.objects.setdefault(name, {})
-
-    def add_objects(self, type_name: str, records: List[Dict[str, Any]]) -> None:
-        if type_name not in self.object_types:
-            raise ValueError(f"ObjectType '{type_name}' 不存在")
-        pk_field = self.object_types[type_name]["primary_key"]
-
-        for row_number, record in enumerate(records, start=1):
-            clean = {str(k): json_safe(v) for k, v in record.items()}
-            pk_value = clean.get(pk_field)
-            if pk_value is None or str(pk_value).strip() == "":
-                raise ValueError(
-                    f"对象类型 {type_name} 第 {row_number} 行主键 {pk_field} 为空；拒绝静默丢弃记录"
-                )
-
-            key = str(pk_value)
-            if key in self.objects[type_name]:
-                raise ValueError(
-                    f"对象类型 {type_name} 存在重复主键 {key}；拒绝覆盖已有实例"
-                )
-            self.objects[type_name][key] = clean
-            self.links.add_node(
-                make_node_id(type_name, key),
-                type=type_name,
-                pk=key,
-                label=f"{type_name}:{key}",
-                **{str(k): str(v) for k, v in clean.items() if v is not None},
-            )
-
-    def add_link_type(
-        self,
-        name: str,
-        source_type: str,
-        target_type: str,
-        description: str = "",
-        source_property: str = "",
-        target_property: str = "",
-    ) -> None:
-        self.link_types[name] = {
-            "source": source_type,
-            "target": target_type,
-            "description": description,
-            "source_property": source_property,
-            "target_property": target_property,
-        }
-
-    def add_links(
-        self,
-        link_name: str,
-        pairs: List[Tuple[str, str]],
-    ) -> None:
-        if link_name not in self.link_types:
-            return
-
-        info = self.link_types[link_name]
-        src_type, tgt_type = info["source"], info["target"]
-
-        for src_pk, tgt_pk in pairs:
-            src_node = make_node_id(src_type, src_pk)
-            tgt_node = make_node_id(tgt_type, tgt_pk)
-            if src_node in self.links and tgt_node in self.links:
-                self.links.add_edge(
-                    src_node,
-                    tgt_node,
-                    key=link_name,
-                    label=link_name,
-                    relation_type=link_name,
-                    source_type=src_type,
-                    target_type=tgt_type,
-                    source_pk=str(src_pk),
-                    target_pk=str(tgt_pk),
-                    description=info.get("description", ""),
-                )
-
-    def create_object(self, type_name: str, data: Dict[str, Any]) -> Optional[str]:
-        if type_name not in self.object_types:
-            return None
-
-        pk_field = self.object_types[type_name]["primary_key"]
-        clean = {str(k): json_safe(v) for k, v in data.items()}
-        if clean.get(pk_field) is None or str(clean.get(pk_field)).strip() == "":
-            raise ValueError(f"创建 {type_name} 失败：必须显式提供有效主键 {pk_field}")
-
-        key = str(clean[pk_field])
-        if key in self.objects[type_name]:
-            raise ValueError(f"主键 {key} 已存在")
-
-        self.objects[type_name][key] = clean
-        self.links.add_node(
-            make_node_id(type_name, key),
-            type=type_name,
-            pk=key,
-            label=f"{type_name}:{key}",
-            **{str(k): str(v) for k, v in clean.items() if v is not None},
-        )
-        self.actions_log.append({
-            "action": "create", "type": type_name, "pk": key,
-            "data": clean, "timestamp": datetime.now().isoformat(),
-        })
-        return key
-
-    def update_object(
-        self, type_name: str, primary_key: str, updates: Dict[str, Any]
-    ) -> bool:
-        key = str(primary_key)
-        if type_name not in self.objects or key not in self.objects[type_name]:
-            return False
-
-        pk_field = self.object_types[type_name]["primary_key"]
-        if pk_field in updates and str(updates[pk_field]) != key:
-            raise ValueError("不允许通过更新操作修改主键")
-
-        clean_updates = {k: json_safe(v) for k, v in updates.items()}
-        self.objects[type_name][key].update(clean_updates)
-        node_id = make_node_id(type_name, key)
-
-        if node_id in self.links:
-            for k, v in clean_updates.items():
-                self.links.nodes[node_id][k] = str(v) if v is not None else None
-
-        self.actions_log.append({
-            "action": "update", "type": type_name, "pk": key,
-            "updates": clean_updates, "timestamp": datetime.now().isoformat(),
-        })
-        return True
-
-    def delete_object(self, type_name: str, primary_key: str) -> bool:
-        key = str(primary_key)
-        if type_name not in self.objects or key not in self.objects[type_name]:
-            return False
-
-        del self.objects[type_name][key]
-        node_id = make_node_id(type_name, key)
-        if node_id in self.links:
-            self.links.remove_node(node_id)
-
-        self.actions_log.append({
-            "action": "delete", "type": type_name, "pk": key,
-            "timestamp": datetime.now().isoformat(),
-        })
-        return True
-
-    def summary(self) -> str:
-        lines = ["### 本体摘要"]
-        lines.append(f"- **Object Types**：{list(self.object_types.keys())}")
-        for type_name, info in self.object_types.items():
-            count = len(self.objects.get(type_name, {}))
-            lines.append(
-                f"  - `{type_name}`：**{count}** 个对象；"
-                f"主键：`{info['primary_key']}`；"
-                f"属性数：{len(info['properties'])}"
-            )
-        lines.append(f"- **Link Types**：{list(self.link_types.keys())}")
-        lines.append(f"- **实体节点数**：{self.links.number_of_nodes()}")
-        lines.append(f"- **关系边数**：{self.links.number_of_edges()}")
-        lines.append(f"- **Action 次数**：{len(self.actions_log)}")
-        return "\n".join(lines)
-
-    def _extract_question_tokens(self, question: str) -> List[str]:
-        """从问题中提取可用于匹配实体的关键词（数字 ID、英文词、中文词）。"""
-        text = (question or "").strip().lower()
-        if not text:
-            return []
-
-        tokens: List[str] = []
-        # 连续数字 / 字母数字 ID（如 1001、emp_1001）
-        tokens.extend(re.findall(r"[a-z0-9][a-z0-9_\-]{1,}", text))
-        # 中文连续词（2 字以上）
-        tokens.extend(re.findall(r"[\u4e00-\u9fff]{2,}", text))
-        # 去重并过滤过短 token
-        seen = set()
-        result = []
-        for t in tokens:
-            t = t.strip()
-            if len(t) < 2 or t in seen:
-                continue
-            # 过滤常见停用词（中英）
-            if t in {
-                "哪个", "哪些", "什么", "多少", "如何", "怎么", "是否",
-                "属于", "相关", "关系", "查询", "显示", "列出", "所有",
-                "the", "and", "or", "for", "with", "from", "that", "this",
-                "what", "which", "where", "when", "how", "many", "list",
-            }:
-                continue
-            seen.add(t)
-            result.append(t)
-        return result
-
-    def retrieve_relevant_objects(
-        self,
-        question: str,
-        max_per_type: int = 30,
-        max_total: int = 120,
-    ) -> Dict[str, List[Dict[str, Any]]]:
-        """
-        按问题关键词检索相关实例，并补充其一跳邻居。
-        无命中时回退为每种类型少量样本，保证问答仍可用。
-        """
-        tokens = self._extract_question_tokens(question)
-        selected: Dict[str, Dict[str, Dict[str, Any]]] = {
-            t: {} for t in self.object_types
-        }
-        matched_node_ids: List[str] = []
-
-        def _record_matches(obj: Dict[str, Any], tokens: List[str]) -> bool:
-            if not tokens:
-                return False
-            blob = " ".join(str(v).lower() for v in obj.values() if v is not None)
-            return any(tok in blob for tok in tokens)
-
-        # 1) 关键词命中
-        if tokens:
-            for type_name, objects in self.objects.items():
-                for pk, obj in objects.items():
-                    if _record_matches(obj, tokens):
-                        selected[type_name][pk] = obj
-                        matched_node_ids.append(make_node_id(type_name, pk))
-                        if len(selected[type_name]) >= max_per_type:
-                            break
-
-        # 2) 一跳邻居扩展（关系路径问答更完整）
-        if matched_node_ids and self.links.number_of_edges() > 0:
-            neighbor_ids = set()
-            for nid in matched_node_ids[:80]:
-                if nid not in self.links:
-                    continue
-                neighbor_ids.update(self.links.predecessors(nid))
-                neighbor_ids.update(self.links.successors(nid))
-            for nid in neighbor_ids:
-                attrs = self.links.nodes.get(nid) or {}
-                t = attrs.get("type")
-                pk = attrs.get("pk")
-                if not t or pk is None or t not in selected:
-                    continue
-                if pk in selected[t]:
-                    continue
-                obj = self.objects.get(t, {}).get(str(pk))
-                if obj is None:
-                    continue
-                if len(selected[t]) >= max_per_type:
-                    continue
-                selected[t][str(pk)] = obj
-
-        # 3) 无命中则回退抽样
-        total = sum(len(v) for v in selected.values())
-        if total == 0:
-            for type_name, objects in self.objects.items():
-                for pk, obj in list(objects.items())[: min(10, max_per_type)]:
-                    selected[type_name][pk] = obj
-
-        # 4) 全局上限裁剪（保持类型尽量均衡）
-        total = sum(len(v) for v in selected.values())
-        if total > max_total:
-            # 按类型轮询截断
-            result: Dict[str, List[Dict[str, Any]]] = {t: [] for t in selected}
-            keys = {t: list(objs.keys()) for t, objs in selected.items()}
-            while sum(len(v) for v in result.values()) < max_total:
-                progressed = False
-                for t in list(keys.keys()):
-                    if not keys[t]:
-                        continue
-                    pk = keys[t].pop(0)
-                    result[t].append(selected[t][pk])
-                    progressed = True
-                    if sum(len(v) for v in result.values()) >= max_total:
-                        break
-                if not progressed:
-                    break
-            return result
-
-        return {
-            t: list(objs.values())
-            for t, objs in selected.items()
-            if objs
-        }
-
-    def to_context_for_llm(
-        self,
-        max_objects: Optional[int] = None,
-        question: Optional[str] = None,
-        mode: str = "retrieve",
-        max_chars: int = 60000,
-    ) -> str:
-        """
-        构建 LLM 上下文。
-
-        mode:
-          - retrieve: 按问题检索相关对象（推荐，默认）
-          - sample:   每种类型最多 max_objects 条
-          - full:     尽量全量，但仍受 max_chars 硬限制
-
-        max_chars 为序列化后字符串的软上限，防止超出模型上下文。
-        """
-        context: Dict[str, Any] = {
-            "object_types": {},
-            "link_types": self.link_types,
-            "sample_objects": {},
-            "recent_actions": self.actions_log[-5:],
-            "context_mode": mode,
-            "note": "仅包含与问题相关或抽样的实例；完整数据见本体工作台。",
-        }
-
-        for type_name, info in self.object_types.items():
-            count = len(self.objects.get(type_name, {}))
-            context["object_types"][type_name] = {
-                "primary_key": info["primary_key"],
-                "properties": info["properties"],
-                "description": info.get("description", ""),
-                "count": count,
-            }
-
-        if mode == "retrieve" and question:
-            context["sample_objects"] = self.retrieve_relevant_objects(
-                question,
-                max_per_type=max_objects or 30,
-                max_total=(max_objects or 30) * max(1, len(self.object_types)),
-            )
-            context["context_mode"] = "retrieve"
-        else:
-            limit = max_objects
-            if mode == "full":
-                # 全量模式仍设安全上限，避免一次序列化百万行
-                limit = None
-            for type_name in self.object_types:
-                records = list(self.objects.get(type_name, {}).values())
-                if limit is not None:
-                    records = records[:limit]
-                context["sample_objects"][type_name] = records
-
-        # 紧凑 JSON，并按字符预算逐步收缩实例
-        def _dump(ctx: Dict[str, Any]) -> str:
-            return json.dumps(ctx, ensure_ascii=False, separators=(",", ":"), default=str)
-
-        payload = _dump(context)
-        if len(payload) <= max_chars:
-            return payload
-
-        # 超限：按类型均匀裁剪 sample_objects
-        samples = context.get("sample_objects") or {}
-        if samples:
-            # 每轮减半
-            for _ in range(8):
-                for t in list(samples.keys()):
-                    arr = samples[t]
-                    if not isinstance(arr, list) or len(arr) <= 1:
-                        continue
-                    samples[t] = arr[: max(1, len(arr) // 2)]
-                context["sample_objects"] = samples
-                context["note"] = (
-                    "上下文已按大小自动裁剪；若答案不完整，请缩小问题范围或提高检索上限。"
-                )
-                payload = _dump(context)
-                if len(payload) <= max_chars:
-                    return payload
-
-            # 仍超限：只保留 schema
-            context["sample_objects"] = {}
-            context["note"] = (
-                "实例数据过大已全部省略，仅保留类型与关系定义。"
-                "请改用「智能检索」或减少数据量后重试。"
-            )
-            payload = _dump(context)
-
-        return payload
-
-    def export_json(self, compact: bool = False) -> str:
-        """导出完整本体 JSON。
-
-        compact=True 时使用紧凑分隔符（版本快照落盘用），
-        默认 indent=2 便于人工阅读（下载按钮用）。
-        边导出完整属性（含 key=关系名），保证 from_dict 可无损重建。
-        """
-        data = {
-            "format_version": 2,
-            "object_types": self.object_types,
-            "objects": self.objects,
-            "link_types": self.link_types,
-            "links": [
-                {
-                    "source": u,
-                    "target": v,
-                    "key": str(k),
-                    **{str(attr): json_safe(val) for attr, val in d.items()},
-                }
-                for u, v, k, d in self.links.edges(keys=True, data=True)
-            ],
-            "data_mapping": self.data_mapping,
-            "actions_log": self.actions_log,
-            "exported_at": datetime.now().isoformat(),
-        }
-        if compact:
-            return json.dumps(
-                data, ensure_ascii=False, separators=(",", ":"), default=str
-            )
-        return json.dumps(data, ensure_ascii=False, indent=2, default=str)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "Ontology":
-        """从 export_json 格式的字典重建本体（版本加载 / 回滚 / 刷新恢复）。
-
-        重建顺序：先注册类型并导入实例（先节点），再注册关系类型，
-        最后显式以 key=关系名 加边——若不传 key，networkx 会分配整数键，
-        get_neighbors / find_path / 关系分析中的关系名会静默劣化。
-        兼容旧格式（links 只有 type 无 key）：用 type 作 key，属性从 link_types 推导。
-        """
-        ontology = cls()
-
-        for type_name, info in (data.get("object_types") or {}).items():
-            ontology.add_object_type(
-                str(type_name),
-                str(info.get("primary_key", "")),
-                [str(p) for p in info.get("properties", [])],
-                str(info.get("description", "")),
-            )
-
-        for type_name, objects in (data.get("objects") or {}).items():
-            if type_name in ontology.object_types:
-                ontology.add_objects(type_name, list(objects.values()))
-
-        for link_name, info in (data.get("link_types") or {}).items():
-            ontology.add_link_type(
-                str(link_name),
-                str(info.get("source", "")),
-                str(info.get("target", "")),
-                str(info.get("description", "")),
-                str(info.get("source_property", "")),
-                str(info.get("target_property", "")),
-            )
-
-        for edge in data.get("links") or []:
-            source = str(edge.get("source", ""))
-            target = str(edge.get("target", ""))
-            if source not in ontology.links or target not in ontology.links:
-                # 两端节点必须已存在，避免产生无 type 属性的幽灵节点
-                continue
-
-            key = edge.get("key")
-            attrs = {
-                str(k): v for k, v in edge.items()
-                if k not in ("source", "target", "key")
-            }
-            if key is None:
-                # 旧格式降级：type 即关系名，缺失属性从 link_types 推导
-                key = str(edge.get("type") or edge.get("label") or "")
-                info = ontology.link_types.get(str(key), {})
-                src_type = ontology.links.nodes[source].get("type", "")
-                tgt_type = ontology.links.nodes[target].get("type", "")
-                attrs.setdefault("label", key)
-                attrs.setdefault("relation_type", key)
-                attrs.setdefault("source_type", src_type)
-                attrs.setdefault("target_type", tgt_type)
-                attrs.setdefault("description", info.get("description", ""))
-
-            ontology.links.add_edge(source, target, key=str(key), **attrs)
-
-        ontology.data_mapping = {
-            str(k): dict(v) for k, v in (data.get("data_mapping") or {}).items()
-        }
-        ontology.actions_log = list(data.get("actions_log") or [])
-        return ontology
-
-    def snapshot_dict(self) -> Dict[str, Any]:
-        """导出为字典（快照落盘 / hash 计算用，不含时间戳字段）。"""
-        data = json.loads(self.export_json(compact=True))
-        data.pop("exported_at", None)
-        return data
-
-    def export_owl(self) -> str:
-        graph = Graph()
-        ex = Namespace("http://example.org/ontology#")
-        graph.bind("ex", ex)
-        graph.bind("owl", OWL)
-        graph.bind("rdfs", RDFS)
-        ontology_uri = URIRef("http://example.org/ontology")
-        graph.add((ontology_uri, RDF.type, OWL.Ontology))
-
-        for type_name, info in self.object_types.items():
-            cls = ex[type_name]
-            graph.add((cls, RDF.type, OWL.Class))
-            graph.add((cls, RDFS.label, Literal(type_name)))
-            if info.get("description"):
-                graph.add((cls, RDFS.comment, Literal(info["description"])))
-
-            for prop in info["properties"]:
-                prop_uri = ex[f"{type_name}_{prop}"]
-                graph.add((prop_uri, RDF.type, OWL.DatatypeProperty))
-                graph.add((prop_uri, RDFS.domain, cls))
-                graph.add((prop_uri, RDFS.label, Literal(prop)))
-
-        # 导出全部实例，不再截断为固定 40 条
-        for type_name, objects in self.objects.items():
-            for pk, obj in objects.items():
-                instance = ex[f"{type_name}_{pk}"]
-                graph.add((instance, RDF.type, ex[type_name]))
-                graph.add((instance, RDFS.label, Literal(f"{type_name}:{pk}")))
-                for prop, value in obj.items():
-                    if value is not None:
-                        graph.add((
-                            instance,
-                            ex[f"{type_name}_{prop}"],
-                            Literal(str(value)),
-                        ))
-
-        for relation_name, info in self.link_types.items():
-            prop = ex[relation_name]
-            graph.add((prop, RDF.type, OWL.ObjectProperty))
-            graph.add((prop, RDFS.domain, ex[info["source"]]))
-            graph.add((prop, RDFS.range, ex[info["target"]]))
-            graph.add((prop, RDFS.label, Literal(relation_name)))
-            if info.get("description"):
-                graph.add((prop, RDFS.comment, Literal(info["description"])))
-
-        for source, target, data in self.links.edges(data=True):
-            relation_name = data.get("relation_type") or data.get("label")
-            if relation_name:
-                graph.add((
-                    ex[source.replace(":", "_")],
-                    ex[relation_name],
-                    ex[target.replace(":", "_")],
-                ))
-
-        return graph.serialize(format="xml")
-
-
-# ---------------------------------------------------------------------
-# 自动建模
-# ---------------------------------------------------------------------
-class AutoOntologyBuilder:
-    def __init__(self) -> None:
-        self.ontology = Ontology()
-
-    @staticmethod
-    def infer_primary_key(df: pd.DataFrame, table_name: str) -> str:
-        if len(df.columns) == 0:
-            raise ValueError(f"表 {table_name} 没有可用列")
-
-        for col in df.columns:
-            col_lower = str(col).lower()
-            if (
-                col_lower in ("id", "pk")
-                or col_lower.endswith("_id")
-                or col_lower == f"{table_name.lower()}_id"
-            ):
-                if df[col].is_unique and df[col].notna().all():
-                    return str(col)
-
-        for col in df.columns:
-            if df[col].is_unique and df[col].notna().all():
-                return str(col)
-
-        # No reliable single-column identity was found. The UI may let a user
-        # choose a key explicitly; the builder must never guess the first column.
-        return ""
-
-    def from_dataframes(
-        self,
-        data: Dict[str, pd.DataFrame],
-        primary_keys: Optional[Dict[str, str]] = None,
-        manual_links: Optional[List[Dict[str, Any]]] = None,
-    ) -> Ontology:
-        primary_keys = primary_keys or {}
-        manual_links = manual_links or []
-
-        normalized_data: Dict[str, pd.DataFrame] = {}
-        actual_pks: Dict[str, str] = {}
-
-        for table_name, original_df in data.items():
-            df = original_df.copy()
-            df.columns = [str(col).strip() for col in df.columns]
-            df = df.loc[:, [c for c in df.columns if c != ""]]
-
-            if df.empty and len(df.columns) == 0:
-                continue
-
-            pk = primary_keys.get(table_name) or self.infer_primary_key(df, table_name)
-            if not pk or pk not in df.columns:
-                raise ValueError(
-                    f"数据表 {table_name} 无法自动识别可靠主键，请在本体建模配置中人工选择主键"
-                )
-            if df[pk].isna().any() or df[pk].astype(str).str.strip().eq("").any():
-                raise ValueError(f"数据表 {table_name} 主键列 {pk} 存在空值")
-            if df[pk].astype(str).duplicated().any():
-                raise ValueError(f"数据表 {table_name} 主键列 {pk} 存在重复值")
-
-            actual_pks[table_name] = pk
-            normalized_data[table_name] = df
-
-            self.ontology.add_object_type(
-                table_name,
-                pk,
-                list(df.columns),
-                f"来自数据源：{table_name}",
-            )
-            self.ontology.add_objects(table_name, safe_records(df))
-            self.ontology.data_mapping[table_name] = {
-                "source_name": table_name,
-                "primary_key": pk,
-                "columns": list(df.columns),
-                "row_count": len(df),
-                "loaded_count": len(self.ontology.objects[table_name]),
-            }
-
-        self._auto_detect_links(normalized_data, actual_pks)
-
-        for link in manual_links:
-            self._add_manual_link(normalized_data, link)
-
-        return self.ontology
-
-    def _auto_detect_links(
-        self,
-        data: Dict[str, pd.DataFrame],
-        primary_keys: Dict[str, str],
-    ) -> None:
-        for source_table, source_df in data.items():
-            source_pk = primary_keys[source_table]
-
-            for target_table, target_df in data.items():
-                if source_table == target_table:
-                    continue
-
-                target_pk = primary_keys[target_table]
-                target_columns = {str(c).lower(): str(c) for c in target_df.columns}
-
-                candidate_columns = []
-                for col in source_df.columns:
-                    col_name = str(col)
-                    lower = col_name.lower()
-                    if col_name == source_pk:
-                        continue
-                    if (
-                        lower == target_pk.lower()
-                        or lower == f"{target_table.lower()}_id"
-                        or lower.endswith(f"_{target_table.lower()}_id")
-                    ):
-                        candidate_columns.append(col_name)
-
-                for source_col in candidate_columns:
-                    relation_name = f"{source_table}_to_{target_table}"
-                    if relation_name not in self.ontology.link_types:
-                        self.ontology.add_link_type(
-                            relation_name,
-                            source_table,
-                            target_table,
-                            f"自动识别：{source_table}.{source_col} → "
-                            f"{target_table}.{target_pk}",
-                            source_property=source_col,
-                            target_property=target_pk,
-                        )
-
-                    pairs = [
-                        (str(row[source_pk]), str(row[source_col]))
-                        for _, row in source_df.iterrows()
-                        if pd.notna(row[source_pk]) and pd.notna(row[source_col])
-                    ]
-                    self.ontology.add_links(relation_name, pairs)
-
-    def _add_manual_link(
-        self,
-        data: Dict[str, pd.DataFrame],
-        link: Dict[str, Any],
-    ) -> None:
-        source = link["source"]
-        target = link["target"]
-        source_col = link["source_col"]
-        relation_name = link["name"]
-
-        if source not in data or target not in data:
-            raise ValueError(f"关系 {relation_name} 的源表或目标表不存在")
-        if source_col not in data[source].columns:
-            raise ValueError(f"源关联列 {source}.{source_col} 不存在")
-
-        source_pk = self.ontology.object_types[source]["primary_key"]
-        target_pk = self.ontology.object_types[target]["primary_key"]
-
-        self.ontology.add_link_type(
-            relation_name,
-            source,
-            target,
-            link.get("description", "手动指定"),
-            source_property=source_col,
-            target_property=target_pk,
-        )
-        pairs = [
-            (str(row[source_pk]), str(row[source_col]))
-            for _, row in data[source].iterrows()
-            if pd.notna(row.get(source_pk)) and pd.notna(row.get(source_col))
-        ]
-        self.ontology.add_links(relation_name, pairs)
 
 
 # ---------------------------------------------------------------------
@@ -982,265 +332,6 @@ def create_schema_graph(ontology: Ontology) -> str:
     }
     """)
     return pyvis_html(net)
-
-
-def create_business_object_graph(ontology: Ontology) -> str:
-    """
-    业务对象关系图：AntV X6 图形引擎 + Dagre 自动分层布局。
-
-    数据来自本体摘要同源信息：
-    - 节点 = 实体类型（名称 + 实例数 / 主键 / 属性数）
-    - 边 = 关系类型（关系名标签 + 箭头指向目标实体）
-
-    生成自包含 HTML（CDN 引入 X6 与 dagre），经
-    st.components.v1.html 嵌入，与 pyvis 图谱同模式。
-    """
-    # ---- 数据提取（与 summary() 同源） ----
-    nodes = []
-    for index, (type_name, info) in enumerate(ontology.object_types.items()):
-        nodes.append({
-            "id": type_name,
-            "label": type_name,
-            "count": len(ontology.objects.get(type_name, {})),
-            "primary_key": str(info.get("primary_key", "")),
-            "prop_count": len(info.get("properties", [])),
-            "description": str(info.get("description", "")),
-            "color": TYPE_COLORS[index % len(TYPE_COLORS)],
-        })
-
-    edges = []
-    for relation_name, info in ontology.link_types.items():
-        source, target = info["source"], info["target"]
-        if source not in ontology.object_types or target not in ontology.object_types:
-            continue
-        edges.append({
-            "source": source,
-            "target": target,
-            "label": relation_name,
-            "description": str(info.get("description", relation_name)),
-        })
-
-    graph_data = json.dumps(
-        {"nodes": nodes, "edges": edges},
-        ensure_ascii=False, default=str,
-    )
-
-    # ---- 自包含 HTML（X6 + Dagre，CDN 引入） ----
-    return f"""<!DOCTYPE html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<style>
-  html, body {{ margin: 0; padding: 0; background: #f5f5f5;
-    font-family: "Source Sans Pro", "PingFang SC", "Microsoft YaHei", sans-serif; }}
-  #toolbar {{ display: flex; gap: 8px; padding: 8px 12px;
-    background: #ffffff; border-bottom: 1px solid #e0e0e0; }}
-  #toolbar button {{ background: #ffffff; color: #1f1f1f;
-    border: 1px solid #d6d6d6; border-radius: 6px; padding: 4px 12px;
-    font-size: 13px; font-weight: 600; cursor: pointer; }}
-  #toolbar button:hover {{ background: #ececec; border-color: #bfbfbf; }}
-  #bo-graph {{ width: 100%; height: 660px; }}
-  /* X6 HTML 节点卡片样式 */
-  .bo-card {{ width: 180px; border-radius: 8px; overflow: hidden;
-    box-shadow: 0 2px 6px rgba(0,0,0,0.18); cursor: move; }}
-  .bo-card-head {{ padding: 8px 12px; font-size: 15px; font-weight: 700;
-    text-align: center; white-space: nowrap; overflow: hidden;
-    text-overflow: ellipsis; }}
-  .bo-card-body {{ background: #ffffff; padding: 6px 12px 8px;
-    font-size: 12px; color: #3d3d3d; line-height: 1.7; }}
-  .bo-card-body .row {{ display: flex; justify-content: space-between; }}
-  .bo-card-body .k {{ color: #7a7a7a; }}
-  .bo-card-body .v {{ font-weight: 600; color: #1f1f1f;
-    max-width: 110px; white-space: nowrap; overflow: hidden;
-    text-overflow: ellipsis; }}
-  /* tooltip */
-  #bo-tip {{ position: fixed; display: none; z-index: 999;
-    background: #2b2b2b; color: #ffffff; padding: 8px 12px;
-    border-radius: 6px; font-size: 12px; line-height: 1.6;
-    max-width: 320px; pointer-events: none; }}
-</style>
-</head>
-<body>
-<div id="toolbar">
-  <button id="btn-fit">⤢ 适应画布</button>
-  <button id="btn-layout">↻ 重新布局</button>
-  <button id="btn-png">⬇ 导出 PNG</button>
-  <span style="margin-left:auto; font-size:12px; color:#7a7a7a;
-    align-self:center;">拖拽节点 · 滚轮缩放 · 空白处平移</span>
-</div>
-<div id="bo-graph"></div>
-<div id="bo-tip"></div>
-
-<script src="https://cdn.jsdelivr.net/npm/@antv/x6@2.18.1/dist/index.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
-<script>
-const DATA = {graph_data};
-
-// ---- Dagre 自动分层布局（左到右） ----
-function computeLayout() {{
-  const g = new dagre.graphlib.Graph();
-  g.setGraph({{ rankdir: "LR", nodesep: 60, ranksep: 110,
-    marginx: 40, marginy: 40 }});
-  g.setDefaultEdgeLabel(() => ({{}}));
-  DATA.nodes.forEach(n => g.setNode(n.id, {{ width: 180, height: 108 }}));
-  DATA.edges.forEach(e => g.setEdge(e.source, e.target));
-  dagre.layout(g);
-  return g;
-}}
-
-// ---- X6 画布 ----
-// 注意：Streamlit iframe 加载时容器 CSS 尺寸可能尚未生效（clientWidth/Height 为 0），
-// X6 会把 0 尺寸写成 inline style 导致画布永久不可见。
-// 因此构造时显式指定 width/height，并在初始化后强制恢复容器尺寸。
-const boContainer = document.getElementById("bo-graph");
-boContainer.style.width = "100%";
-boContainer.style.height = "660px";
-const graph = new X6.Graph({{
-  container: boContainer,
-  width: boContainer.clientWidth || 900,
-  height: 660,
-  grid: {{ size: 10, visible: true,
-    args: {{ color: "#e8e8e8", thickness: 1 }} }},
-  interacting: true,
-  panning: true,
-  mousewheel: {{ enabled: true, modifiers: [], minScale: 0.2, maxScale: 4 }},
-  connecting: {{ snap: false }},
-}});
-// iframe 尺寸就绪后重设画布尺寸（覆盖 X6 写入的 0x0 inline style）
-setTimeout(() => {{
-  const w = boContainer.clientWidth || 900;
-  graph.resize(w, 660);
-}}, 100);
-
-// ---- 节点：HTML 卡片（实体名 + 统计） ----
-function fontColor(bg) {{
-  const v = bg.replace("#", "");
-  const r = parseInt(v.substr(0, 2), 16),
-        g = parseInt(v.substr(2, 2), 16),
-        b = parseInt(v.substr(4, 2), 16);
-  return (r * 299 + g * 587 + b * 114) / 1000 > 150 ? "#1a1a1a" : "#ffffff";
-}}
-
-function esc(s) {{
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}}
-
-// X6 2.x UMD 的 html shape 必须先经 HTML.register 注册
-// （renderHTMLComponent 从 shapeMaps[shape] 读取 html，节点级 html 属性不生效）
-X6.Shape.HTML.register({{
-  shape: "bo-card",
-  width: 180,
-  height: 108,
-  html: (cell) => {{
-    const n = cell.getData();
-    const div = document.createElement("div");
-    div.className = "bo-card";
-    div.innerHTML =
-      '<div class="bo-card-head" style="background:' + n.color +
-      ';color:' + fontColor(n.color) + ';">' + esc(n.label) + "</div>" +
-      '<div class="bo-card-body">' +
-      '<div class="row"><span class="k">实例数</span>' +
-      '<span class="v">' + n.count + "</span></div>" +
-      '<div class="row"><span class="k">主键</span>' +
-      '<span class="v" title="' + esc(n.primary_key) + '">' +
-      esc(n.primary_key) + "</span></div>" +
-      '<div class="row"><span class="k">属性数</span>' +
-      '<span class="v">' + n.prop_count + "</span></div>" +
-      "</div>";
-    return div;
-  }},
-}});
-
-const layout = computeLayout();
-DATA.nodes.forEach(n => {{
-  const pos = layout.node(n.id);
-  graph.addNode({{
-    id: n.id,
-    shape: "bo-card",
-    x: pos.x - 90,
-    y: pos.y - 54,
-    width: 180,
-    height: 108,
-    data: n,
-  }});
-}});
-
-// ---- 边：正交路由 + 关系名标签 + 箭头 ----
-DATA.edges.forEach(e => {{
-  graph.addEdge({{
-    source: {{ cell: e.source }},
-    target: {{ cell: e.target }},
-    shape: "edge",
-    attrs: {{
-      line: {{ stroke: "#4d4d4d", strokeWidth: 2,
-        targetMarker: {{ name: "block", size: 8 }} }},
-    }},
-    router: {{ name: "orth" }},
-    connector: {{ name: "rounded" }},
-    labels: [{{
-      attrs: {{ label: {{ text: e.label, fill: "#4d4d4d",
-        fontSize: 12, fontWeight: 600,
-        textWrap: {{ width: 140, height: 32, ellipsis: true }} }},
-        rect: {{ fill: "#f5f5f5", stroke: "#d6d6d6", strokeWidth: 1,
-          rx: 4, ry: 4 }} }},
-      position: {{ distance: 0.5, offset: 0 }},
-    }}],
-    data: e,
-  }});
-}});
-
-// ---- tooltip（hover 显示完整描述） ----
-const tip = document.getElementById("bo-tip");
-graph.on("node:mouseenter", ({{ node }}) => {{
-  const d = node.getData();
-  tip.innerHTML = "<b>" + esc(d.label) + "</b><br>" +
-    "实例数：" + d.count + " · 主键：" + esc(d.primary_key) +
-    " · 属性数：" + d.prop_count +
-    (d.description ? "<br>" + esc(d.description) : "");
-  tip.style.display = "block";
-}});
-graph.on("node:mousemove", ({{ e }}) => {{
-  tip.style.left = e.clientX + 14 + "px";
-  tip.style.top = e.clientY + 14 + "px";
-}});
-graph.on("node:mouseleave", () => {{ tip.style.display = "none"; }});
-graph.on("edge:mouseenter", ({{ edge }}) => {{
-  const d = edge.getData();
-  tip.innerHTML = "<b>" + esc(d.label) + "</b><br>" + esc(d.description);
-  tip.style.display = "block";
-}});
-graph.on("edge:mouseleave", () => {{ tip.style.display = "none"; }});
-
-// ---- 工具栏 ----
-document.getElementById("btn-fit").addEventListener("click", () => {{
-  graph.zoomToFit({{ padding: 40, maxScale: 2 }});
-}});
-document.getElementById("btn-layout").addEventListener("click", () => {{
-  const g2 = computeLayout();
-  DATA.nodes.forEach(n => {{
-    const pos = g2.node(n.id);
-    const cell = graph.getCellById(n.id);
-    if (cell) {{
-      cell.position(pos.x - 90, pos.y - 54, {{ transition: {{
-        duration: 300, timing: "linear" }} }});
-    }}
-  }});
-}});
-document.getElementById("btn-png").addEventListener("click", () => {{
-  graph.toPNG((dataUri) => {{
-    const a = document.createElement("a");
-    a.href = dataUri;
-    a.download = "business_object_graph.png";
-    a.click();
-  }}, {{ padding: 20, backgroundColor: "#f5f5f5" }});
-}});
-
-// 初始适应画布
-setTimeout(() => graph.zoomToFit({{ padding: 40, maxScale: 1.5 }}), 200);
-</script>
-</body>
-</html>"""
 
 
 def create_instance_graph(
@@ -1855,6 +946,16 @@ def _friendly_llm_error(exc: Exception) -> str:
             "请在侧边栏切换为「智能检索」降级模式，或更换支持 function calling 的模型。"
             f"\n原始错误：{msg}"
         )
+    if any(
+        k in lower
+        for k in ("could not connect", "connection refused", "connection to server",
+                  "source unreachable", "源不可达")
+    ):
+        return (
+            "虚拟数据源不可达：请检查数据库连接（数据源页可做源健康检查）。"
+            "虚拟模式下问答需要实时访问源。"
+            f"\n原始错误：{msg}"
+        )
     return f"调用失败：{msg}"
 
 
@@ -2126,6 +1227,92 @@ def _pg_dependency_error() -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------
+# OBDA 虚拟数据源注册（查询时实时访问 PostgreSQL）
+# ---------------------------------------------------------------------
+def _register_virtual_source(
+    host: str, port: int, database: str, user: str, password: str,
+    schema: str, tables: List[str],
+) -> Tuple[Optional[VirtualOntologyAdapter], Optional[str]]:
+    """注册 PG 源为虚拟数据源并构建适配器；返回 (适配器, 错误)。"""
+    try:
+        source_id = f"pg:{database}.{schema}"
+        connection = SourceConnection(
+            host=host, port=int(port), database=database,
+            user=user, password=password, schema=schema,
+        )
+        source = PostgresVirtualSource(source_id, connection)
+        health = source.health_check()
+        if not health.get("ok"):
+            return None, f"源不可达：{health.get('detail', '')}"
+
+        object_types: Dict[str, Dict[str, Any]] = {}
+        data_mapping: Dict[str, Dict[str, Any]] = {}
+        for table in tables:
+            table_schema = source.table_schema(table)
+            columns = list(table_schema.columns.keys())
+            if not columns:
+                return None, f"表 {table} 没有可用列"
+            # 样本推断主键（复用 AutoOntologyBuilder 的命名约定逻辑）
+            sample = source.fetch_rows(table, limit=200)
+            sample_df = pd.DataFrame(sample.rows, columns=columns)
+            pk = AutoOntologyBuilder.infer_primary_key(sample_df, table)
+            if not pk:
+                return None, (
+                    f"表 {table} 无法自动识别可靠主键，"
+                    "虚拟模式要求稳定主键（lookup/排序依赖）"
+                )
+            object_types[table] = {
+                "primary_key": pk,
+                "properties": columns,
+                "description": f"虚拟数据源：{source_id}.{table}",
+            }
+            data_mapping[table] = {
+                "source_name": table, "primary_key": pk,
+                "columns": columns,
+                "source_id": source_id, "virtual": True,
+            }
+
+        # 关系：按列名约定识别（同 _auto_detect_links 的约定）
+        link_types: Dict[str, Dict[str, Any]] = {}
+        table_list = [t for t in tables if t in object_types]
+        for source_table in table_list:
+            source_pk = object_types[source_table]["primary_key"]
+            for target_table in table_list:
+                if source_table == target_table:
+                    continue
+                target_pk = object_types[target_table]["primary_key"]
+                for col in object_types[source_table]["properties"]:
+                    lower = str(col).lower()
+                    if col == source_pk:
+                        continue
+                    if (
+                        lower == target_pk.lower()
+                        or lower == f"{target_table.lower()}_id"
+                        or lower.endswith(f"_{target_table.lower()}_id")
+                    ):
+                        link_name = f"{source_table}_to_{target_table}"
+                        link_types[link_name] = {
+                            "source": source_table, "target": target_table,
+                            "description": f"{source_table}.{col} → {target_table}.{target_pk}",
+                            "source_property": col,
+                            "target_property": target_pk,
+                        }
+                        break
+
+        registry = SourceRegistry(SOURCE_REGISTRY_FILE)
+        registry.upsert(RegisteredSource(
+            source_id=source_id, source_kind="postgresql",
+            connection=connection, tables=list(tables),
+            registered_at=datetime.now().isoformat(),
+        ))
+        adapter = VirtualOntologyAdapter(
+            source, object_types, link_types, data_mapping)
+        return adapter, None
+    except Exception as exc:
+        return None, str(exc)
+
+
 def build_pg_engine(
     host: str,
     port: int,
@@ -2201,6 +1388,125 @@ def list_pg_tables(engine, schema: str = "public") -> List[Dict[str, Any]]:
         {"table": str(r[0]), "approx_rows": int(r[1] or 0)}
         for r in rows
     ]
+
+
+def list_pg_columns(engine, schema: str, table_names: List[str]) -> Dict[str, Dict[str, str]]:
+    """从 information_schema 提取列类型并归一（建模元数据用）。"""
+    from sqlalchemy import text
+
+    if not table_names:
+        return {}
+    schema = (schema or "public").strip() or "public"
+    sql = text(
+        """
+        SELECT table_name, column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema = :schema AND table_name = ANY(:tables)
+        ORDER BY table_name, ordinal_position
+        """
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(sql, {"schema": schema, "tables": list(table_names)}).fetchall()
+    result: Dict[str, Dict[str, str]] = {}
+    for table, column, data_type in rows:
+        result.setdefault(str(table), {})[str(column)] = pg_kind(str(data_type))
+    return result
+
+
+def list_pg_table_metadata(engine, schema: str, table_names: List[str]) -> Dict[str, Dict[str, Any]]:
+    """提取表/列注释与外键约束（schema_autogen 的元数据输入）。
+
+    返回 {table: {"description": 表注释, "columns": {col: {"kind", "description", "nullable"}},
+    "primary_key": col|None, "foreign_keys": [{source_column, target_table, target_column,
+    constraint_name}]}}。
+    """
+    from sqlalchemy import text
+
+    if not table_names:
+        return {}
+    schema = (schema or "public").strip() or "public"
+    result: Dict[str, Dict[str, Any]] = {
+        str(t): {"description": "", "columns": {}, "primary_key": None, "foreign_keys": []}
+        for t in table_names
+    }
+
+    columns_sql = text(
+        """
+        SELECT c.table_name, c.column_name, c.data_type, c.is_nullable,
+               col_description(
+                   (quote_ident(:schema) || '.' || quote_ident(c.table_name))::regclass,
+                   c.ordinal_position
+               ) AS column_comment
+        FROM information_schema.columns c
+        WHERE c.table_schema = :schema AND c.table_name = ANY(:tables)
+        ORDER BY c.table_name, c.ordinal_position
+        """
+    )
+    tables_sql = text(
+        """
+        SELECT t.table_name,
+               obj_description(
+                   (quote_ident(:schema) || '.' || quote_ident(t.table_name))::regclass
+               ) AS table_comment
+        FROM information_schema.tables t
+        WHERE t.table_schema = :schema AND t.table_name = ANY(:tables)
+        """
+    )
+    pk_sql = text(
+        """
+        SELECT kcu.table_name, kcu.column_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON kcu.constraint_name = tc.constraint_name
+         AND kcu.table_schema = tc.table_schema
+        WHERE tc.constraint_type = 'PRIMARY KEY'
+          AND tc.table_schema = :schema AND tc.table_name = ANY(:tables)
+        ORDER BY kcu.table_name, kcu.ordinal_position
+        """
+    )
+    fk_sql = text(
+        """
+        SELECT
+            kcu.table_name AS source_table,
+            kcu.column_name AS source_column,
+            ccu.table_name AS target_table,
+            ccu.column_name AS target_column,
+            tc.constraint_name
+        FROM information_schema.table_constraints tc
+        JOIN information_schema.key_column_usage kcu
+          ON kcu.constraint_name = tc.constraint_name
+         AND kcu.table_schema = tc.table_schema
+        JOIN information_schema.constraint_column_usage ccu
+          ON ccu.constraint_name = tc.constraint_name
+         AND ccu.table_schema = tc.table_schema
+        WHERE tc.constraint_type = 'FOREIGN KEY'
+          AND tc.table_schema = :schema AND tc.table_name = ANY(:tables)
+        """
+    )
+    params = {"schema": schema, "tables": list(table_names)}
+    with engine.connect() as conn:
+        for table, column, data_type, is_nullable, comment in conn.execute(columns_sql, params):
+            entry = result.setdefault(str(table), {"description": "", "columns": {}, "primary_key": None, "foreign_keys": []})
+            entry["columns"][str(column)] = {
+                "kind": pg_kind(str(data_type)),
+                "description": str(comment) if comment else "",
+                "nullable": str(is_nullable).upper() == "YES",
+            }
+        for table, comment in conn.execute(tables_sql, params):
+            if str(table) in result and comment:
+                result[str(table)]["description"] = str(comment)
+        for table, column in conn.execute(pk_sql, params):
+            if str(table) in result and result[str(table)]["primary_key"] is None:
+                result[str(table)]["primary_key"] = str(column)
+        for source, source_col, target, target_col, constraint in conn.execute(fk_sql, params):
+            if str(source) in result:
+                result[str(source)]["foreign_keys"].append({
+                    "source_column": str(source_col),
+                    "target_table": str(target),
+                    "target_column": str(target_col),
+                    "constraint_name": str(constraint),
+                })
+    return result
 
 
 def load_pg_tables(
@@ -2300,6 +1606,7 @@ VERSIONS_DIR = os.path.join(WORKSPACE_DIR, "versions")
 QUESTION_SETS_DIR = os.path.join(WORKSPACE_DIR, "question_sets")
 EVAL_RUNS_DIR = os.path.join(WORKSPACE_DIR, "eval_runs")
 CURRENT_POINTER_FILE = os.path.join(WORKSPACE_DIR, "current.json")
+SOURCE_REGISTRY_FILE = os.path.join(WORKSPACE_DIR, "source_registry.json")
 
 VERSION_STATUS_FLOW = ["draft", "validated", "released", "deprecated"]
 
@@ -2480,6 +1787,31 @@ def update_version_status(version_id: str, new_status: str) -> bool:
     meta["status"] = new_status
     _atomic_write_json(path, data, compact=True)
     return True
+
+
+def delete_version(version_id: str) -> Tuple[bool, Optional[str]]:
+    """删除指定版本快照文件；返回 (成功, 错误)。
+
+    若该版本是 current.json 指针当前绑定的版本，则同时清除指针
+    （刷新后不再自动恢复），由调用方决定是否清空当前会话本体。
+    """
+    path = _version_path(version_id)
+    if not os.path.isfile(path):
+        return False, f"版本 {version_id} 不存在"
+    pointer = read_current_pointer()
+    is_current = bool(
+        pointer and str(pointer.get("version_id") or "") == str(version_id)
+    )
+    try:
+        os.remove(path)
+    except OSError as exc:
+        return False, f"删除失败：{exc}"
+    if is_current:
+        try:
+            os.remove(CURRENT_POINTER_FILE)
+        except OSError:
+            pass
+    return True, None
 
 
 def _update_current_pointer(version_id: str, ontology_hash: str) -> None:
@@ -2873,12 +2205,7 @@ def save_eval_run(run: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------
 # Streamlit 主界面（st.navigation 多页 + 页面函数）
 # ---------------------------------------------------------------------
-st.title("🕸️ iOnto V5.1")
-st.caption(
-    "企业本体建模 Pipeline 工作台 · 数据源 → 本体建模 → 映射工作台 → 智能问答 → "
-    "问题测评 → 版本管理 · CSV/Excel · Schema/实例图谱 · LLM 问答 · "
-    "证据溯源 · 确定性测评 · 版本快照/回滚"
-)
+st.title("iOnto")
 
 # ---- 全局 session_state 初始化（延续 v2 key，避免破坏现有交互） ----
 if "ontology_v2" not in st.session_state:
@@ -2893,6 +2220,18 @@ if "manual_links_config" not in st.session_state:
     st.session_state.manual_links_config = []
 if "restored_version_id" not in st.session_state:
     st.session_state.restored_version_id = None
+if "design_spec_v2" not in st.session_state:
+    st.session_state.design_spec_v2 = None
+if "table_meta_v2" not in st.session_state:
+    st.session_state.table_meta_v2 = {}
+if "table_meta_fp_v2" not in st.session_state:
+    st.session_state.table_meta_fp_v2 = ""
+if "pg_column_kinds_v2" not in st.session_state:
+    st.session_state.pg_column_kinds_v2 = {}
+if "pg_table_metadata_v2" not in st.session_state:
+    st.session_state.pg_table_metadata_v2 = {}
+if "design_next_id" not in st.session_state:
+    st.session_state.design_next_id = 0
 
 # ---- 刷新恢复：session 为空且 current.json 存在时自动重建本体 ----
 if st.session_state.ontology_v2 is None:
@@ -2910,7 +2249,7 @@ if st.session_state.ontology_v2 is None:
 
 # ---- 侧边栏：LLM 配置 + 问答模式（全局共享） ----
 with st.sidebar:
-    st.header("⚙️ LLM 配置（可选）")
+    st.header("LLM 配置")
     saved_llm_config = load_llm_config()
     api_key = st.text_input(
         "API Key", value=saved_llm_config["api_key"], type="password"
@@ -2930,27 +2269,27 @@ with st.sidebar:
         except OSError as exc:
             st.error(f"保存失败：{exc}")
 
-    st.header("💬 问答模式")
-    st.info(
-        "固定使用确定性本体查询 Pipeline：LLM 解析问题，"
-        "查询规划器生成计划，本体引擎执行，校验器验证，溯源引擎生成证据。"
-    )
-
     st.divider()
-    if st.button("🗑️ 重置当前本体"):
-        st.session_state.ontology_v2 = None
-        st.session_state.raw_data_v2 = {}
-        st.session_state.messages_v2 = []
-        st.session_state.pk_config = {}
-        st.session_state.manual_links_config = []
-        st.session_state.source_kinds_v2 = {}
-        for state_key in (
-            "v5_mapping_schema", "v5_mapping_source_fingerprint",
-            "v5_mapping_source_changed", "v5_mapping_preview",
-            "v5_mapping_last_run", "v5_mapping_last_release",
-        ):
-            st.session_state.pop(state_key, None)
-        st.rerun()
+    with st.expander("重置当前本体"):
+        if st.button("确认重置"):
+            st.session_state.ontology_v2 = None
+            st.session_state.raw_data_v2 = {}
+            st.session_state.messages_v2 = []
+            st.session_state.pk_config = {}
+            st.session_state.manual_links_config = []
+            st.session_state.source_kinds_v2 = {}
+            st.session_state.design_spec_v2 = None
+            st.session_state.table_meta_v2 = {}
+            st.session_state.table_meta_fp_v2 = ""
+            st.session_state.pg_column_kinds_v2 = {}
+            st.session_state.design_next_id = 0
+            for state_key in (
+                "v5_mapping_schema", "v5_mapping_source_fingerprint",
+                "v5_mapping_source_changed", "v5_mapping_preview",
+                "v5_mapping_last_run", "v5_mapping_last_release",
+            ):
+                st.session_state.pop(state_key, None)
+            st.rerun()
 
 
 # ---------------------------------------------------------------------
@@ -2960,19 +2299,18 @@ def render_overview() -> None:
     ontology = st.session_state.ontology_v2
 
     st.subheader("Pipeline 总览")
-    st.caption("数据源 → 本体建模 → 智能问答 → 问题测评 → 版本管理")
 
     # 五阶段状态流
     stages = [
-        ("📥 数据源", bool(st.session_state.raw_data_v2) or ontology is not None),
-        ("🏗️ 本体建模", ontology is not None),
-        ("💬 智能问答", ontology is not None and bool(api_key)),
-        ("🧪 问题测评", len(list_eval_runs()) > 0),
-        ("🗂️ 版本管理", len(list_versions()) > 0),
+        ("数据源", bool(st.session_state.raw_data_v2) or ontology is not None),
+        ("本体建模", ontology is not None),
+        ("智能问答", ontology is not None and bool(api_key)),
+        ("问题测评", len(list_eval_runs()) > 0),
+        ("版本管理", len(list_versions()) > 0),
     ]
     cols = st.columns(5)
     for col, (name, ready) in zip(cols, stages):
-        col.metric(name, "✅ 就绪" if ready else "⬜ 待完成")
+        col.metric(name, "就绪" if ready else "待完成")
 
     # 当前版本卡片 + dirty 检测
     pointer = read_current_pointer()
@@ -2984,7 +2322,7 @@ def render_overview() -> None:
             dirty = _ontology_hash(ontology) != pointer.get("ontology_hash")
         st.info(
             f"**{version_id}**"
-            + ("　⚠️ 有未保存修改（Action 修改后未创建新版本）" if dirty else "")
+            + ("　有未保存修改" if dirty else "")
         )
     if st.session_state.restored_version_id:
         st.success(
@@ -2996,11 +2334,17 @@ def render_overview() -> None:
     # 本体统计
     if ontology is not None:
         st.subheader("本体统计")
+        virtual_source = getattr(ontology, "virtual_source", None)
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("实体类型", len(ontology.object_types))
-        m2.metric("实体实例", ontology.links.number_of_nodes())
-        m3.metric("关系类型", len(ontology.link_types))
-        m4.metric("关系实例", ontology.links.number_of_edges())
+        if virtual_source is not None:
+            m2.metric("实体实例", "查询时实时")
+            m3.metric("关系类型", len(ontology.link_types))
+            m4.metric("关系实例", "查询时物化")
+        else:
+            m2.metric("实体实例", ontology.links.number_of_nodes())
+            m3.metric("关系类型", len(ontology.link_types))
+            m4.metric("关系实例", ontology.links.number_of_edges())
 
     # 最近一次测评指标
     runs = list_eval_runs()
@@ -3064,6 +2408,24 @@ def _build_ontology_from_raw(
     return builder.from_dataframes(cleaned, pks, manual_links or [])
 
 
+def _dedupe_columns(df: pd.DataFrame, table_name: str) -> pd.DataFrame:
+    """列名去重：strip 后重复的列依次加后缀 _2/_3…（pyarrow 序列化要求唯一列名）。
+
+    pandas 读 CSV 时对完全重复的列名自动加 .1/.2 后缀，此处统一归一为 _2/_3。
+    """
+    df = df.copy()
+    df = df.loc[:, [str(c).strip() != "" for c in df.columns]]
+    stripped = [str(col).strip() for col in df.columns]
+    seen: Dict[str, int] = {}
+    new_names: List[str] = []
+    for col in stripped:
+        count = seen.get(col, 0) + 1
+        seen[col] = count
+        new_names.append(col if count == 1 else f"{col}_{count}")
+    df.columns = new_names
+    return df
+
+
 def _commit_raw_data(
     preview_data: Dict[str, pd.DataFrame],
     auto_build: bool = True,
@@ -3073,6 +2435,11 @@ def _commit_raw_data(
 
     返回错误信息；成功返回 None。
     """
+    preview_data = {
+        str(name): _dedupe_columns(df, str(name))
+        for name, df in (preview_data or {}).items()
+        if isinstance(df, pd.DataFrame)
+    }
     st.session_state.raw_data_v2 = preview_data or {}
     st.session_state.source_kinds_v2 = {str(name): source_kind for name in (preview_data or {})}
     st.session_state.pop("v5_mapping_preview", None)
@@ -3080,6 +2447,12 @@ def _commit_raw_data(
     st.session_state.messages_v2 = []
     st.session_state.manual_links_config = []
     st.session_state.pk_config = {}
+    st.session_state.design_spec_v2 = None
+    st.session_state.table_meta_v2 = {}
+    st.session_state.table_meta_fp_v2 = ""
+    if source_kind != "postgresql":
+        st.session_state.pg_column_kinds_v2 = {}
+        st.session_state.pg_table_metadata_v2 = {}
 
     if not auto_build:
         st.session_state.ontology_v2 = None
@@ -3091,19 +2464,133 @@ def _commit_raw_data(
         # 把推断出的主键写回配置，便于后续在建模页调整
         for type_name, info in ontology.object_types.items():
             st.session_state.pk_config[type_name] = info["primary_key"]
+        _autogenerate_v5_schema(preview_data, source_kind)
         return None
     except Exception as exc:
         st.session_state.ontology_v2 = None
         return str(exc)
 
 
-def render_data_source() -> None:
-    st.subheader("📥 数据源管理")
-    st.caption(
-        "支持 CSV / Excel 多文件导入，或连接 PostgreSQL 选择数据表后自动本体建模。"
-    )
+def _autogenerate_v5_schema(
+    preview_data: Dict[str, pd.DataFrame], source_kind: str
+) -> None:
+    """从元数据自动生成 V5 Schema 并持久化（知识图谱工作台 TBox 数据源）。
 
-    tab_file, tab_pg = st.tabs(["📄 文件上传", "🐘 PostgreSQL"])
+    PG 路径用表/列注释 + FK 约束；文件路径用画像元数据 + 值集命中率。
+    失败静默（建模页的 legacy 流程不受影响），结果缓存到 session。
+    """
+    try:
+        from ontology_domain.schema_autogen import (
+            AutogenColumn, AutogenForeignKey, AutogenTable,
+            autogen_tables_from_table_metas, autogenerate_and_persist,
+        )
+        from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+        from ontology_modeling import extract_table_metas
+
+        pg_metadata = st.session_state.get("pg_table_metadata_v2") or {}
+        tables: Dict[str, AutogenTable] = {}
+        if source_kind == "postgresql" and pg_metadata:
+            for table_name, meta in pg_metadata.items():
+                if table_name not in preview_data:
+                    continue
+                columns = [
+                    AutogenColumn(
+                        name=col_name,
+                        kind=col_info.get("kind", "text"),
+                        description=col_info.get("description", ""),
+                        nullable=col_info.get("nullable", True),
+                    )
+                    for col_name, col_info in (meta.get("columns") or {}).items()
+                ]
+                foreign_keys = [
+                    AutogenForeignKey(
+                        source_table=table_name,
+                        source_column=fk["source_column"],
+                        target_table=fk["target_table"],
+                        target_column=fk["target_column"],
+                        rule="PG外键约束",
+                        constraint_name=fk.get("constraint_name"),
+                    )
+                    for fk in (meta.get("foreign_keys") or [])
+                    if fk.get("target_table") in preview_data
+                ]
+                tables[table_name] = AutogenTable(
+                    table=table_name,
+                    columns=columns,
+                    description=meta.get("description", ""),
+                    primary_key=meta.get("primary_key"),
+                    foreign_keys=foreign_keys,
+                )
+        else:
+            metas = extract_table_metas(
+                preview_data,
+                st.session_state.get("source_kinds_v2") or {},
+                st.session_state.get("pg_column_kinds_v2") or {},
+            )
+            tables = autogen_tables_from_table_metas(metas)
+
+        if not tables:
+            return
+        repository = SQLiteOntologyRepository()
+        schema = autogenerate_and_persist(tables, repository)
+        st.session_state.v5_autogen_schema = schema
+    except Exception:
+        # 自动生成是增强路径，不阻断主流程。
+        st.session_state.pop("v5_autogen_schema", None)
+
+
+def _autogenerate_v5_schema_from_ontology(ontology: "Ontology") -> None:
+    """建模页重建本体后同步刷新 V5 autogen schema（TBox 联动）。
+
+    从 legacy Ontology 的 object_types/link_types 直接转换（含设计页的
+    类型改名、列子集、手动关系），保证知识图谱工作台 TBox 与建模结果
+    一致；主键/描述取自 legacy 结构。
+    """
+    try:
+        from ontology_domain.schema_autogen import (
+            AutogenColumn, AutogenForeignKey, AutogenTable,
+            autogenerate_and_persist,
+        )
+        from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+
+        tables: Dict[str, AutogenTable] = {}
+        for type_name, info in ontology.object_types.items():
+            prop_names = list(info.get("properties") or [])
+            pk = info.get("primary_key")
+            if pk and pk not in prop_names:
+                prop_names.insert(0, pk)
+            columns = [AutogenColumn(name=str(p)) for p in prop_names]
+            tables[type_name] = AutogenTable(
+                table=type_name,
+                columns=columns,
+                description=str(info.get("description") or ""),
+                primary_key=pk,
+            )
+        for link_name, link_info in ontology.link_types.items():
+            source = link_info.get("source")
+            target = link_info.get("target")
+            if source not in tables or target not in tables:
+                continue
+            tables[source].foreign_keys.append(AutogenForeignKey(
+                source_table=source,
+                source_column=str(link_info.get("source_property") or ""),
+                target_table=target,
+                target_column=str(link_info.get("target_property") or ""),
+                rule="建模关系",
+            ))
+        if not tables:
+            return
+        repository = SQLiteOntologyRepository()
+        schema = autogenerate_and_persist(tables, repository)
+        st.session_state.v5_autogen_schema = schema
+    except Exception:
+        st.session_state.pop("v5_autogen_schema", None)
+
+
+def render_data_source() -> None:
+    st.subheader("数据源")
+
+    tab_file, tab_pg = st.tabs(["文件上传", "PostgreSQL"])
 
     # ---- 文件上传 ----
     with tab_file:
@@ -3145,9 +2632,7 @@ def render_data_source() -> None:
                     if err:
                         st.error(f"自动建模失败：{err}")
                     else:
-                        st.success(
-                            "已加载数据并自动生成本体，请到「本体建模」查看结果。"
-                        )
+                        st.success("已加载数据并自动生成本体。")
                         st.rerun()
 
     # ---- PostgreSQL ----
@@ -3211,10 +2696,10 @@ def render_data_source() -> None:
 
             btn_c1, btn_c2, _ = st.columns([1, 1, 2])
             with btn_c1:
-                test_clicked = st.button("🔌 测试连接", key="pg_test_conn")
+                test_clicked = st.button("测试连接", key="pg_test_conn")
             with btn_c2:
                 list_clicked = st.button(
-                    "📋 加载表列表", type="primary", key="pg_list_tables"
+                    "加载表列表", type="primary", key="pg_list_tables"
                 )
 
             if test_clicked or list_clicked:
@@ -3322,11 +2807,19 @@ def render_data_source() -> None:
                         ),
                     )
 
-                    if selected_tables and st.button(
-                        "⬇️ 加载选中表并自动生成本体",
-                        type="primary",
-                        key="pg_load_tables",
-                    ):
+                    c_load, c_virtual = st.columns(2)
+                    with c_load:
+                        load_clicked = st.button(
+                            "加载选中表并自动生成本体",
+                            type="primary",
+                            key="pg_load_tables",
+                        )
+                    with c_virtual:
+                        virtual_clicked = st.button(
+                            "注册为虚拟数据源",
+                            key="pg_register_virtual",
+                        )
+                    if load_clicked and selected_tables:
                         try:
                             with st.spinner(
                                 f"正在从 PostgreSQL 加载 {len(selected_tables)} 张表并建模…"
@@ -3350,6 +2843,18 @@ def render_data_source() -> None:
                                     table_names=selected_tables,
                                     row_limit=limit,
                                 )
+                                try:
+                                    st.session_state.pg_column_kinds_v2 = list_pg_columns(
+                                        engine, str(active_schema), selected_tables
+                                    )
+                                except Exception:
+                                    st.session_state.pg_column_kinds_v2 = {}
+                                try:
+                                    st.session_state.pg_table_metadata_v2 = list_pg_table_metadata(
+                                        engine, str(active_schema), selected_tables
+                                    )
+                                except Exception:
+                                    st.session_state.pg_table_metadata_v2 = {}
                             if not preview_data:
                                 st.warning("未加载到任何数据，请检查表选择。")
                             else:
@@ -3383,6 +2888,39 @@ def render_data_source() -> None:
                                 st.rerun()
                         except Exception as exc:
                             st.error(f"加载表失败：{exc}")
+
+                    if virtual_clicked and selected_tables:
+                        try:
+                            with st.spinner("正在注册虚拟数据源并校验源可达性…"):
+                                active_schema = st.session_state.get(
+                                    "pg_active_schema", pg_schema
+                                )
+                                adapter, err = _register_virtual_source(
+                                    host=pg_host, port=int(pg_port),
+                                    database=pg_database, user=pg_user,
+                                    password=pg_password, schema=str(active_schema),
+                                    tables=selected_tables,
+                                )
+                            if err or adapter is None:
+                                st.error(f"虚拟数据源注册失败：{err}")
+                            else:
+                                st.session_state.ontology_v2 = adapter
+                                st.session_state.raw_data_v2 = {}
+                                st.session_state.source_kinds_v2 = {}
+                                st.session_state.messages_v2 = []
+                                st.session_state.v5_mapping_schema = None
+                                st.session_state.pop("v5_mapping_preview", None)
+                                st.session_state.pop("v5_mapping_last_run", None)
+                                st.success(
+                                    f"虚拟模式已启用（{adapter.source.source_id} · "
+                                    f"{len(adapter.object_types)} 个类型 · "
+                                    f"{len(adapter.link_types)} 种关系）。"
+                                    "问答将实时查询源，源数据刷新后无需重新装载。"
+                                )
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"虚拟数据源注册失败：{exc}")
+
                 else:
                     st.info("当前 Schema 下没有基表。")
 
@@ -3393,7 +2931,6 @@ def render_data_source() -> None:
             f"{ont.links.number_of_nodes()} 个实例 · "
             f"{len(ont.link_types)} 种关系 · "
             f"{ont.links.number_of_edges()} 条关系边。"
-            "请到「本体建模」查看图谱与详情。"
         )
     elif st.session_state.raw_data_v2:
         st.warning(
@@ -3405,135 +2942,537 @@ def render_data_source() -> None:
 # ---------------------------------------------------------------------
 # 页面 3：本体建模（建模配置 + 生成后的 7 个子 tab）
 # ---------------------------------------------------------------------
-def _render_modeling_config(
-    raw_data: Dict[str, pd.DataFrame],
-    *,
-    expanded: bool = True,
-) -> None:
-    """建模配置：主键网格 + 手动关系（配置存普通 key，防跨页丢失）。"""
-    with st.expander("⚙️ 数据建模配置（主键 / 手动关系）", expanded=expanded):
-        # 原始表摘要，避免“像没加载成功”
-        st.markdown("**已加载数据表**")
-        summary_rows = []
-        for table_name, df in raw_data.items():
-            summary_rows.append({
-                "表名": table_name,
-                "行数": int(len(df)),
-                "列数": int(len(df.columns)),
-                "列": ", ".join(str(c) for c in list(df.columns)[:12])
-                + ("…" if len(df.columns) > 12 else ""),
-            })
-        if summary_rows:
-            st.dataframe(
-                pd.DataFrame(summary_rows),
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.warning("原始数据为空。")
+def _ensure_table_metas(raw_data: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
+    """提取并缓存表元数据（fingerprint 变更才重算）。"""
+    from ontology_domain.mapping_workbench import source_fingerprint
 
-        st.markdown("**主键配置**")
-        usable = {
-            name: df for name, df in raw_data.items()
-            if isinstance(df, pd.DataFrame) and len(df.columns) > 0
-        }
+    fingerprint = source_fingerprint(raw_data, st.session_state.get("source_kinds_v2") or {})
+    if (
+        st.session_state.table_meta_v2
+        and st.session_state.table_meta_fp_v2 == fingerprint
+    ):
+        return st.session_state.table_meta_v2
+    metas = extract_table_metas(
+        raw_data,
+        st.session_state.get("source_kinds_v2") or {},
+        st.session_state.get("pg_column_kinds_v2") or {},
+    )
+    st.session_state.table_meta_v2 = metas
+    st.session_state.table_meta_fp_v2 = fingerprint
+    return metas
+
+
+def _ensure_design_spec(raw_data: Dict[str, pd.DataFrame]) -> OntologyDesignSpec:
+    """获取或推导设计规格；无 spec 时从当前本体或元数据初始化。"""
+    spec = st.session_state.design_spec_v2
+    if spec is not None and (spec.types or spec.links):
+        return spec
+    ontology = st.session_state.ontology_v2
+    if ontology is not None:
+        spec = spec_from_ontology(ontology)
+    else:
+        metas = _ensure_table_metas(raw_data)
+        types = []
+        next_id = st.session_state.design_next_id
+        for table, meta in metas.items():
+            pk = meta.primary_key_candidates[0].column if meta.primary_key_candidates else ""
+            if not pk:
+                continue
+            types.append(TypeDesign(
+                id=f"t{next_id}", name=table, source_table=table,
+                primary_key=pk, properties=[c.name for c in meta.columns],
+                description=f"来自数据源：{table}"))
+            next_id += 1
+        spec = OntologyDesignSpec(types=types)
+        st.session_state.design_next_id = next_id
+    # 推导出的 id 可能与已有 widget key 冲突，统一重排保证唯一
+    _renumber_spec_ids(spec)
+    st.session_state.design_spec_v2 = spec
+    return spec
+
+
+def _renumber_spec_ids(spec: OntologyDesignSpec) -> None:
+    """按当前顺序重排 type/link id，避免与既有 widget key 撞车。"""
+    next_id = st.session_state.design_next_id
+    for design in spec.types:
+        design.id = f"t{next_id}"
+        next_id += 1
+    for link in spec.links:
+        link.id = f"l{next_id}"
+        next_id += 1
+    st.session_state.design_next_id = next_id
+
+
+def _render_metadata_panel(raw_data: Dict[str, pd.DataFrame]) -> None:
+    """数据表元数据：表级摘要 + 选表列证据表。"""
+    metas = _ensure_table_metas(raw_data)
+    if not metas:
+        st.warning("没有可提取元数据的数据表。")
+        return
+
+    st.markdown("**数据表元数据**")
+    summary_rows = []
+    for table, meta in metas.items():
+        pk_text = "、".join(c.column for c in meta.primary_key_candidates[:3]) or "无候选"
+        summary_rows.append({
+            "表名": table,
+            "来源": "PostgreSQL" if meta.source_kind == "postgresql" else "文件",
+            "行数": meta.row_count,
+            "列数": len(meta.columns),
+            "主键候选": pk_text,
+            "外键候选数": len(meta.fk_candidates),
+        })
+    st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+    selected_table = st.selectbox(
+        "查看表的列详情",
+        list(metas.keys()),
+        key="design_meta_table",
+    )
+    meta = metas.get(selected_table)
+    if meta is not None:
+        col_rows = [{
+            "列": c.name,
+            "类型": c.kind,
+            "唯一": "是" if c.unique else "否",
+            "非空": "是" if c.non_null else "否",
+            "空值数": c.null_count,
+            "样本值": "、".join(str(v) for v in c.sample_values),
+        } for c in meta.columns]
+        st.dataframe(pd.DataFrame(col_rows), use_container_width=True, hide_index=True)
+
+
+def _render_type_designs(
+    spec: OntologyDesignSpec,
+    raw_data: Dict[str, pd.DataFrame],
+    metas: Dict[str, Any],
+) -> None:
+    """业务对象设计：每条 TypeDesign 一个 expander。
+
+    支持多表组合（join_tables 按主键合并属性）与属性级编辑
+    （改名/换源列/自定义属性），参考 OntoSphere T-Box authoring。
+    """
+    st.markdown("**业务对象**")
+    table_names = list(raw_data.keys())
+    if not table_names:
+        st.info("请先在「数据源」页加载数据。")
+        return
+
+    to_remove = None
+    for design in spec.types:
+        meta = metas.get(design.source_table)
+        pk_help = "\n".join(
+            f"{c.column}（{c.reason}）" for c in (meta.primary_key_candidates if meta else [])
+        ) or "无自动候选"
+        join_note = f" + {len(design.join_tables)} 表组合" if design.join_tables else ""
+        header = (
+            f"{design.name or '(未命名)'} · 源 {design.source_table}{join_note} · "
+            f"主键 {design.primary_key or '未选'} · {len(design.properties)} 属性"
+        )
+        with st.expander(header):
+            c1, c2 = st.columns(2)
+            with c1:
+                source_table = st.selectbox(
+                    "源数据表", table_names,
+                    index=table_names.index(design.source_table)
+                    if design.source_table in table_names else 0,
+                    key=f"design_src_{design.id}",
+                )
+                design.source_table = source_table
+                meta = metas.get(source_table)
+                columns = [c.name for c in meta.columns] if meta else []
+                design.name = st.text_input(
+                    "类型名称", value=design.name,
+                    key=f"design_name_{design.id}",
+                ).strip()
+            with c2:
+                pk_options = columns
+                pk_index = (
+                    pk_options.index(design.primary_key)
+                    if design.primary_key in pk_options else 0
+                )
+                design.primary_key = st.selectbox(
+                    "主键", pk_options, index=pk_index,
+                    key=f"design_pk_{design.id}",
+                    help=pk_help,
+                )
+                design.description = st.text_input(
+                    "描述", value=design.description,
+                    key=f"design_desc_{design.id}",
+                )
+
+            # ---- 多表组合：按主键 join 合并属性 ----
+            other_tables = [t for t in table_names if t != design.source_table]
+            join_default = [t for t in design.join_tables if t in other_tables]
+            design.join_tables = st.multiselect(
+                "组合表（按主键合并属性）",
+                other_tables, default=join_default,
+                key=f"design_joins_{design.id}",
+                help="选中后，组合表中主键相同的行会把额外列合并进该业务对象",
+            )
+            all_columns: List[str] = list(columns)
+            for jt in design.join_tables:
+                jt_meta = metas.get(jt)
+                if jt_meta:
+                    for c in jt_meta.columns:
+                        if c.name not in all_columns:
+                            all_columns.append(c.name)
+
+            # ---- 属性编辑：列子集 + 属性级改名/自定义 ----
+            kind_map: Dict[str, str] = {}
+            for tb in [design.source_table] + design.join_tables:
+                tb_meta = metas.get(tb)
+                if tb_meta:
+                    for c in tb_meta.columns:
+                        kind_map.setdefault(c.name, c.kind)
+            default_props = [p for p in design.properties if p in all_columns]
+            design.properties = st.multiselect(
+                "属性（列子集）",
+                all_columns,
+                default=default_props,
+                key=f"design_props_{design.id}",
+                format_func=lambda col, km=kind_map: f"{col} · {km.get(col, '?')}",
+            )
+
+            # 属性级设计：从 properties 推导可编辑行
+            if design.property_designs:
+                existing = {p.name: p for p in design.property_designs}
+                design.property_designs = [
+                    existing.get(p, PropertyDesign(name=p, source_column=p,
+                                                   source_table=design.source_table))
+                    for p in design.properties
+                ]
+            with st.expander("属性编辑（改名 / 自定义属性）", expanded=False):
+                _render_property_designs(design, all_columns)
+
+            if design.source_table in raw_data:
+                preview_cols: List[str] = []
+                for c in [design.primary_key] + design.properties:
+                    if c and c in raw_data[design.source_table].columns and c not in preview_cols:
+                        preview_cols.append(c)
+                preview_df = raw_data[design.source_table]
+                if preview_cols:
+                    st.dataframe(
+                        preview_df[preview_cols].head(5),
+                        use_container_width=True, hide_index=True,
+                    )
+            if st.button("删除该业务对象", key=f"design_del_{design.id}"):
+                to_remove = design.id
+
+    if to_remove is not None:
+        spec.types = [t for t in spec.types if t.id != to_remove]
+        st.rerun()
+
+    add_c1, _ = st.columns([1, 2])
+    with add_c1:
+        new_table = st.selectbox("从表添加", table_names, key="design_add_table")
+        if st.button("添加业务对象", key="design_add_type"):
+            meta = metas.get(new_table)
+            pk = meta.primary_key_candidates[0].column if meta and meta.primary_key_candidates else ""
+            next_id = st.session_state.design_next_id
+            st.session_state.design_next_id = next_id + 1
+            spec.types.append(TypeDesign(
+                id=f"t{next_id}", name=new_table, source_table=new_table,
+                primary_key=pk,
+                properties=[c.name for c in meta.columns] if meta else [],
+                description=f"来自数据源：{new_table}",
+            ))
+            st.rerun()
+
+
+def _render_property_designs(design: TypeDesign, all_columns: List[str]) -> None:
+    """属性级编辑表：每行 = 本体属性名 + 源列（可空 = 自定义属性）。"""
+    if not design.property_designs:
+        st.caption("先在上方「属性（列子集）」选择列，再在此逐属性改名或改为自定义。")
+        return
+    col_options = ["（自定义，无源列）"] + all_columns
+    to_remove_prop = None
+    for i, prop in enumerate(design.property_designs):
+        pc1, pc2, pc3 = st.columns([2, 2, 1])
+        with pc1:
+            prop.name = st.text_input(
+                "属性名", value=prop.name,
+                key=f"pd_name_{design.id}_{i}",
+            ).strip()
+        with pc2:
+            current = prop.source_column if prop.source_column in col_options else "（自定义，无源列）"
+            selected = st.selectbox(
+                "源列", col_options,
+                index=col_options.index(current) if current in col_options else 0,
+                key=f"pd_col_{design.id}_{i}",
+            )
+            prop.source_column = "" if selected == "（自定义，无源列）" else selected
+        with pc3:
+            if st.button("删", key=f"pd_del_{design.id}_{i}"):
+                to_remove_prop = i
+    if to_remove_prop is not None:
+        removed = design.property_designs.pop(to_remove_prop)
+        if removed.name in design.properties:
+            design.properties.remove(removed.name)
+        st.rerun()
+
+
+def _render_fk_candidates(
+    spec: OntologyDesignSpec,
+    raw_data: Dict[str, pd.DataFrame],
+    metas: Dict[str, Any],
+) -> None:
+    """外键候选面板：自动检测结果 + 采纳为关系定义。"""
+    all_candidates = []
+    for meta in metas.values():
+        all_candidates.extend(meta.fk_candidates)
+    if not all_candidates:
+        return
+
+    with st.expander(f"外键候选（自动检测 {len(all_candidates)} 条）"):
+        rows = [{
+            "源表.列": f"{c.source_table}.{c.source_column}",
+            "目标表.主键": f"{c.target_table}.{c.target_column}",
+            "规则": c.rule,
+            "匹配数": c.match_count if c.match_count is not None else "—",
+        } for c in all_candidates]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+        type_by_table = {t.source_table: t.name for t in spec.types}
+        labels = []
+        usable = []
+        for c in all_candidates:
+            source_type = type_by_table.get(c.source_table)
+            target_type = type_by_table.get(c.target_table)
+            if not source_type or not target_type:
+                continue
+            labels.append(
+                f"{source_type}.{c.source_column} → {target_type}.{c.target_column}"
+                f"（匹配 {c.match_count}）"
+            )
+            usable.append((c, source_type, target_type))
         if not usable:
-            st.error("没有包含列的数据表，无法配置主键。")
+            st.info("先在上方定义对应源表/目标表的业务对象，才能采纳外键候选。")
+            return
+        selected = st.multiselect("选择要采纳的候选", labels, key="design_fk_select")
+        if st.button("采纳所选为关系定义", key="design_fk_adopt"):
+            adopted = 0
+            for label in selected:
+                index = labels.index(label)
+                cand, source_type, target_type = usable[index]
+                if any(l.name == f"{source_type}_to_{target_type}" for l in spec.links):
+                    continue
+                next_id = st.session_state.design_next_id
+                st.session_state.design_next_id = next_id + 1
+                spec.links.append(LinkDesign(
+                    id=f"l{next_id}",
+                    name=f"{source_type}_to_{target_type}",
+                    source_type=source_type,
+                    source_property=cand.source_column,
+                    target_type=target_type,
+                    target_property=cand.target_column,
+                    description=f"采纳外键候选：{c.rule}",
+                ))
+                adopted += 1
+            if adopted:
+                st.success(f"已采纳 {adopted} 条候选为关系定义。")
+                st.rerun()
+            else:
+                st.info("所选候选均已存在对应关系。")
+
+
+def _render_link_designs(
+    spec: OntologyDesignSpec,
+    raw_data: Dict[str, pd.DataFrame],
+) -> None:
+    """关系设计：每条 LinkDesign 一个 expander。"""
+    st.markdown("**关系**")
+    type_names = [t.name for t in spec.types]
+    if not type_names:
+        st.info("先定义业务对象，再配置关系。")
+        return
+    table_for_type = {t.name: t.source_table for t in spec.types}
+
+    to_remove = None
+    for link in spec.links:
+        header = (
+            f"{link.name or '(未命名)'}：{link.source_type}.{link.source_property}"
+            f" → {link.target_type}.{link.target_property}"
+        )
+        with st.expander(header):
+            c1, c2 = st.columns(2)
+            with c1:
+                link.name = st.text_input(
+                    "关系名称", value=link.name,
+                    key=f"link_name_{link.id}",
+                ).strip()
+                src_index = (
+                    type_names.index(link.source_type)
+                    if link.source_type in type_names else 0
+                )
+                link.source_type = st.selectbox(
+                    "源类型", type_names, index=src_index,
+                    key=f"link_src_{link.id}",
+                )
+                source_columns = [
+                    str(c) for c in raw_data.get(
+                        table_for_type.get(link.source_type, ""), pd.DataFrame()
+                    ).columns
+                ]
+                src_col_index = (
+                    source_columns.index(link.source_property)
+                    if link.source_property in source_columns else 0
+                )
+                link.source_property = st.selectbox(
+                    "源关联列", source_columns, index=src_col_index,
+                    key=f"link_src_col_{link.id}",
+                )
+            with c2:
+                tgt_index = (
+                    type_names.index(link.target_type)
+                    if link.target_type in type_names else 0
+                )
+                link.target_type = st.selectbox(
+                    "目标类型", type_names, index=tgt_index,
+                    key=f"link_tgt_{link.id}",
+                )
+                target_design = next(
+                    (t for t in spec.types if t.name == link.target_type), None)
+                target_columns = [
+                    str(c) for c in raw_data.get(
+                        target_design.source_table if target_design else "",
+                        pd.DataFrame(),
+                    ).columns
+                ]
+                default_target = link.target_property or (
+                    target_design.primary_key if target_design else ""
+                )
+                tgt_col_index = (
+                    target_columns.index(default_target)
+                    if default_target in target_columns else 0
+                )
+                link.target_property = st.selectbox(
+                    "目标关联列", target_columns, index=tgt_col_index,
+                    key=f"link_tgt_col_{link.id}",
+                )
+                link.description = st.text_input(
+                    "描述", value=link.description,
+                    key=f"link_desc_{link.id}",
+                )
+            if st.button("删除该关系", key=f"link_del_{link.id}"):
+                to_remove = link.id
+
+    if to_remove is not None:
+        spec.links = [l for l in spec.links if l.id != to_remove]
+        st.rerun()
+
+    if st.button("添加关系", key="design_add_link"):
+        next_id = st.session_state.design_next_id
+        st.session_state.design_next_id = next_id + 1
+        first_type = type_names[0]
+        second_type = type_names[-1]
+        spec.links.append(LinkDesign(
+            id=f"l{next_id}", name=f"relation_{next_id}",
+            source_type=first_type, source_property="",
+            target_type=second_type, target_property="",
+            description="",
+        ))
+        st.rerun()
+
+
+def _apply_description_edits(ontology: Ontology, spec: OntologyDesignSpec) -> int:
+    """把 spec 中的描述差异 live 应用到当前本体；返回应用条数。"""
+    applied = 0
+    for design in spec.types:
+        info = ontology.object_types.get(design.name)
+        if info is None:
+            continue
+        new_desc = design.description or f"来自数据源：{design.source_table}"
+        if info.get("description") != new_desc:
+            info["description"] = new_desc
+            applied += 1
+    for link in spec.links:
+        info = ontology.link_types.get(link.name)
+        if info is None:
+            continue
+        new_desc = link.description or "手动指定"
+        if info.get("description") != new_desc:
+            info["description"] = new_desc
+            applied += 1
+    return applied
+
+
+def _render_design_studio(raw_data: Dict[str, pd.DataFrame], *, expanded: bool) -> None:
+    """业务对象设计工作台：元数据 → 类型/关系设计 → 按设计生成本体。"""
+    with st.expander("业务对象设计", expanded=expanded):
+        if not raw_data:
+            st.info("请先在「数据源」页上传 CSV / Excel 或连接 PostgreSQL。")
             return
 
-        pk_columns = st.columns(min(3, max(1, len(usable))))
-        for index, (table_name, df) in enumerate(usable.items()):
-            with pk_columns[index % len(pk_columns)]:
-                inferred = AutoOntologyBuilder.infer_primary_key(df, table_name)
-                options = [str(c) for c in df.columns]
-                saved = st.session_state.pk_config.get(table_name)
-                if saved is not None:
-                    saved = str(saved)
-                default_index = (
-                    options.index(saved) if saved in options
-                    else options.index(str(inferred)) if str(inferred) in options
-                    else 0
-                )
-                selected = st.selectbox(
-                    f"{table_name} 主键",
-                    options=options,
-                    index=default_index,
-                    key=f"v2_pk_{table_name}",
-                )
-                st.session_state.pk_config[table_name] = selected
+        metas = _ensure_table_metas(raw_data)
+        spec = _ensure_design_spec(raw_data)
 
-        st.markdown("**手动关系配置（可选）**")
-        relation_count = st.number_input(
-            "手动关系数量", min_value=0, max_value=20, value=0, step=1,
-            key="v2_manual_rel_count",
-        )
-        table_names = list(usable.keys())
-        manual_links: List[Dict[str, Any]] = []
+        _render_metadata_panel(raw_data)
+        _render_type_designs(spec, raw_data, metas)
+        _render_fk_candidates(spec, raw_data, metas)
+        _render_link_designs(spec, raw_data)
 
-        for index in range(int(relation_count)):
-            with st.expander(f"手动关系 {index + 1}", expanded=False):
-                c1, c2 = st.columns(2)
-                with c1:
-                    relation_name = st.text_input(
-                        "关系名称", value=f"manual_relation_{index + 1}",
-                        key=f"v2_rel_name_{index}",
-                    )
-                    source_table = st.selectbox(
-                        "源实体类型", table_names, key=f"v2_rel_src_{index}"
-                    )
-                    source_col = st.selectbox(
-                        "源表关联列",
-                        [str(c) for c in usable[source_table].columns],
-                        key=f"v2_rel_col_{index}",
-                    )
-                with c2:
-                    target_table = st.selectbox(
-                        "目标实体类型", table_names, key=f"v2_rel_tgt_{index}"
-                    )
-                    relation_desc = st.text_input(
-                        "关系描述", value="手动指定",
-                        key=f"v2_rel_desc_{index}",
-                    )
-                manual_links.append({
-                    "name": relation_name.strip() or f"manual_relation_{index + 1}",
-                    "source": source_table,
-                    "target": target_table,
-                    "source_col": source_col,
-                    "description": relation_desc,
-                })
-        st.session_state.manual_links_config = manual_links
+        ontology = st.session_state.ontology_v2
+        if ontology is not None and ontology.actions_log:
+            st.warning(f"重新生成将丢弃 {len(ontology.actions_log)} 条 Action 修改。")
 
-        if st.button("🚀 确认并生成本体", type="primary", key="v2_build_ontology"):
-            try:
-                with st.spinner("正在构建本体与识别关系..."):
-                    ontology = _build_ontology_from_raw(
-                        usable,
-                        primary_keys=dict(st.session_state.pk_config),
-                        manual_links=manual_links,
+        if st.button("按设计生成本体", type="primary", key="design_build"):
+            errors = validate_design(spec, raw_data)
+            if errors:
+                for err in errors:
+                    st.error(err)
+            else:
+                try:
+                    with st.spinner("正在按设计物化本体..."):
+                        builder = AutoOntologyBuilder()
+                        ontology = builder.from_design(spec, raw_data)
+                        st.session_state.ontology_v2 = ontology
+                        # 同步刷新 V5 autogen schema，知识图谱工作台 TBox 联动
+                        _autogenerate_v5_schema_from_ontology(ontology)
+                    st.success(
+                        f"本体生成成功：{len(ontology.object_types)} 类型 · "
+                        f"{ontology.links.number_of_nodes()} 实例 · "
+                        f"{ontology.links.number_of_edges()} 关系。"
                     )
-                    st.session_state.ontology_v2 = ontology
-                st.success(
-                    f"本体生成成功：{len(ontology.object_types)} 类型 · "
-                    f"{ontology.links.number_of_nodes()} 实例 · "
-                    f"{ontology.links.number_of_edges()} 关系。"
-                )
-                st.rerun()
-            except Exception as exc:
-                st.exception(exc)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"生成失败：{exc}")
+
+        # 仅描述差异时支持 live 应用
+        if ontology is not None:
+            current = spec_from_ontology(ontology)
+            desc_only = (
+                {t.name: (t.primary_key, tuple(t.properties), t.source_table)
+                 for t in spec.types}
+                == {t.name: (t.primary_key, tuple(t.properties), t.source_table)
+                    for t in current.types}
+                and {l.name: (l.source_type, l.source_property, l.target_type, l.target_property)
+                     for l in spec.links}
+                == {l.name: (l.source_type, l.source_property, l.target_type, l.target_property)
+                    for l in current.links}
+            )
+            if desc_only:
+                if st.button("应用描述修改", key="design_apply_desc"):
+                    applied = _apply_description_edits(ontology, spec)
+                    if applied:
+                        st.success(f"已即时更新 {applied} 条描述。")
+                        st.rerun()
+                    else:
+                        st.info("没有需要应用的描述修改。")
 
 
 def render_modeling() -> None:
     ontology = st.session_state.ontology_v2
     raw_data = st.session_state.raw_data_v2 or {}
 
-    # 有原始数据时始终可配置/重建；无本体时默认展开配置
+    # 有原始数据时始终可设计/重建；无本体时默认展开设计区
     if raw_data:
-        _render_modeling_config(raw_data, expanded=(ontology is None))
+        _render_design_studio(raw_data, expanded=(ontology is None))
 
     if ontology is None:
         if raw_data:
             st.info(
-                "请在上方确认主键（及可选手动关系）后点击「确认并生成本体」。"
+                "请在上方设计业务对象与关系后点击「按设计生成本体」。"
                 "从数据源加载时会尝试自动建模；若自动建模失败，可在此手动生成。"
             )
         else:
@@ -3544,14 +3483,10 @@ def render_modeling() -> None:
 
     # ---- 已有本体：展示结果 ----
     st.subheader("本体建模结果")
-    st.caption(
-        "以下为当前会话中的本体摘要、图谱与质量检测。"
-        "若需调整主键或补充手动关系，可在上方配置区修改后重新生成。"
-    )
 
     tabs = st.tabs([
-        "📊 概览", "🔗 业务对象关系图", "🏗️ Schema 图谱", "🕸️ 实例图谱",
-        "🔎 关系分析", "🧪 质量检测", "⚡ Action", "📤 导出",
+        "概览", "业务对象关系图", "Schema 图谱", "实例图谱",
+        "关系分析", "质量检测", "Action", "导出",
     ])
 
     # 概览
@@ -3584,15 +3519,31 @@ def render_modeling() -> None:
                 use_container_width=True,
             )
 
-    # 业务对象关系图（AntV X6 + Dagre）
+    # 业务对象关系图（WebVOWL 风格 D3 力导向，T-Box/A-Box 画布内切换）
     with tabs[1]:
-        st.caption(
-            "业务对象关系图：实体（含实例数 / 主键 / 属性数）与关系，"
-            "Dagre 自动分层布局，支持拖拽 / 缩放 / 平移 / 导出 PNG。"
-        )
-        if ontology.object_types:
+        # T-Box 实时预览：设计规格优先，未物化的类型/关系按空实例展示
+        spec = st.session_state.design_spec_v2
+        if spec is not None and (spec.types or spec.links):
+            preview = preview_ontology_from_spec(spec, ontology)
+            if preview.object_types:
+                raw_data = st.session_state.raw_data_v2 or {}
+                table_metas = _ensure_table_metas(raw_data) if raw_data else {}
+                st.caption(
+                    "实时预览设计规格（未点「按设计生成本体」时，新增/修改的"
+                    "业务对象与关系以空实例展示）。"
+                )
+                st.components.v1.html(
+                    create_ontology_graph(preview, table_metas),
+                    height=740,
+                    scrolling=True,
+                )
+            else:
+                st.warning("暂无本体结构。")
+        elif ontology.object_types:
+            raw_data = st.session_state.raw_data_v2 or {}
+            table_metas = _ensure_table_metas(raw_data) if raw_data else {}
             st.components.v1.html(
-                create_business_object_graph(ontology),
+                create_ontology_graph(ontology, table_metas),
                 height=740,
                 scrolling=True,
             )
@@ -3601,10 +3552,6 @@ def render_modeling() -> None:
 
     # Schema 图谱
     with tabs[2]:
-        st.info(
-            "展示实体类型 Class、属性 Property，以及实体类型之间的 "
-            "Object Property。"
-        )
         if ontology.object_types:
             st.components.v1.html(
                 create_schema_graph(ontology),
@@ -3616,7 +3563,6 @@ def render_modeling() -> None:
 
     # 实例图谱
     with tabs[3]:
-        st.caption("按实体类型、关键词和节点数量筛选业务实例关系图。")
         all_types = list(ontology.object_types.keys())
         c1, c2, c3 = st.columns([2, 1, 1])
         with c1:
@@ -3775,10 +3721,6 @@ def render_modeling() -> None:
             st.write(report["self_loops"][:100])
         if report["duplicate_edges"]:
             st.warning(f"重复关系数量：{len(report['duplicate_edges'])}")
-        st.caption(
-            "说明：当前质量检测基于已导入的数据和关系定义；"
-            "尚未实现完整 OWL 推理、SHACL 约束验证。"
-        )
 
     # Action
     with tabs[6]:
@@ -3892,11 +3834,6 @@ def render_modeling() -> None:
             except Exception as exc:
                 st.error(f"OWL 导出失败：{exc}")
 
-        st.caption(
-            "当前 OWL 导出包含类、数据属性、对象属性及实例关系；"
-            "如需生产级语义约束，建议后续补充 SHACL Shapes 和推理验证。"
-        )
-
 
 # ---------------------------------------------------------------------
 # 页面 4：智能问答（含证据溯源）
@@ -3908,11 +3845,17 @@ def render_qa() -> None:
         st.info("请先生成本体（「数据源」→「本体建模」），再进行智能问答。")
         return
 
-    st.subheader("基于本体的智能问答")
-    st.caption(
-        "LLM 负责语义理解和最终表达；查询规划器生成结构化计划，"
-        "本体执行引擎确定性查询，校验器验证结果，溯源引擎生成证据链。"
-    )
+    st.subheader("智能问答")
+
+    # 虚拟模式指示（OBDA：查询时实时访问源）
+    virtual_source = getattr(ontology, "virtual_source", None)
+    if virtual_source is not None:
+        health = virtual_source.health_check()
+        status = "源可达" if health.get("ok") else "源不可达"
+        st.caption(
+            f"虚拟模式 · {virtual_source.source_id} · {status} · "
+            "每次问答实时查询源，校验通道独立重取"
+        )
 
     # 当前版本标签
     pointer = read_current_pointer()
@@ -4205,11 +4148,7 @@ def _render_evaluation_results() -> None:
 def render_evaluation() -> None:
     ontology = st.session_state.ontology_v2
 
-    st.subheader("🧪 问题测评（CQ 问题集 · 自动测评 · 失败归因）")
-    st.caption(
-        "确定性比对为主：数值精确比对 + 证据召回（期望实体/关系出现在证据链中）。"
-        "评测使用与在线问答相同的结构化查询 Pipeline，且必须先保存版本（版本绑定评测）。"
-    )
+    st.subheader("问题测评")
 
     if ontology is None:
         st.info("请先生成本体，再进行问题测评。")
@@ -4225,7 +4164,7 @@ def render_evaluation() -> None:
     questions = load_question_set()
 
     tab_qs, tab_run, tab_results = st.tabs([
-        "📋 问题集", "▶️ 运行测评", "📊 结果与归因",
+        "问题集", "运行测评", "结果与归因",
     ])
 
     with tab_qs:
@@ -4242,9 +4181,9 @@ def render_evaluation() -> None:
             num_rows="dynamic",
             key="v4_question_editor",
         )
-        c1, c2, c3 = st.columns([1, 1, 2])
+        c1, c2 = st.columns(2)
         with c1:
-            if st.button("💾 保存问题集", type="primary"):
+            if st.button("保存问题集", type="primary"):
                 rows = edited.to_dict(orient="records")
                 for row in rows:
                     row["enabled"] = bool(row.get("enabled", True))
@@ -4258,7 +4197,7 @@ def render_evaluation() -> None:
                 st.success(f"已保存 {len(rows)} 个问题。")
                 st.rerun()
         with c2:
-            if st.button("🤖 从本体自动生成候选问题"):
+            if st.button("从本体自动生成候选问题"):
                 candidates = suggest_questions(ontology, max_questions=10)
                 merged = questions + candidates
                 save_question_set(merged)
@@ -4267,11 +4206,6 @@ def render_evaluation() -> None:
                     "（provenance=auto，期望答案由本体确定性计算）。"
                 )
                 st.rerun()
-        with c3:
-            st.caption(
-                "自动生成：计数题 / 属性题 / 邻居题，期望答案从本体计算，"
-                "零成本 ground truth，供人工复核后启用。"
-            )
 
     with tab_run:
         enabled_questions = [q for q in questions if q.get("enabled", True)]
@@ -4282,7 +4216,7 @@ def render_evaluation() -> None:
         elif not api_key:
             st.warning("请先在侧边栏配置 LLM（API Key）。")
         else:
-            if st.button("▶️ 开始测评", type="primary"):
+            if st.button("开始测评", type="primary"):
                 # 强制先保存版本（版本绑定评测，保证可复现）
                 version_id, save_error = save_version(
                     ontology, note="测评前自动保存"
@@ -4322,20 +4256,16 @@ def render_evaluation() -> None:
 def render_versions() -> None:
     ontology = st.session_state.ontology_v2
 
-    st.subheader("🗂️ 版本管理")
-    st.caption(
-        "版本快照（Schema + 映射 + 实例 + 关系）· 生命周期 "
-        "draft → validated → released → deprecated · 差异比较 · 回滚"
-    )
+    st.subheader("版本管理")
 
     # ---- 从当前会话创建版本 ----
     if ontology is not None:
-        with st.expander("➕ 从当前会话创建版本", expanded=True):
+        with st.expander("从当前会话创建版本", expanded=True):
             note = st.text_input(
                 "版本备注", value="", key="v4_version_note",
                 placeholder="例如：新增 Department.manager 关系",
             )
-            if st.button("📸 创建版本快照", type="primary"):
+            if st.button("创建版本快照", type="primary"):
                 version_id, error = save_version(ontology, note=note)
                 if error:
                     st.error(f"创建失败（round-trip 自检未通过）：{error}")
@@ -4382,34 +4312,72 @@ def render_versions() -> None:
             }.get(status)
             bc1, bc2 = st.columns(2)
             with bc1:
-                if next_status and st.button(f"➡️ 升级为 {next_status}"):
+                if next_status and st.button(f"升级为 {next_status}"):
                     if update_version_status(selected_id, next_status):
                         st.success(f"已升级为 {next_status}。")
                         st.rerun()
             with bc2:
-                if status != "deprecated" and st.button("⛔ 标记废弃"):
+                if status != "deprecated" and st.button("标记废弃"):
                     if update_version_status(selected_id, "deprecated"):
                         st.success("已标记废弃。")
                         st.rerun()
 
             # 回滚
             st.divider()
-            st.warning(
-                "回滚将用该版本替换当前本体；原始数据表会清空"
-                "（防止建模页重新生成覆盖回滚结果），问答历史保留。"
-            )
-            if st.button("⏪ 回滚到此版本", type="primary"):
-                loaded, error = load_version(selected_id)
-                if loaded is None:
-                    st.error(f"回滚失败：{error}")
-                else:
-                    st.session_state.ontology_v2 = loaded
-                    st.session_state.raw_data_v2 = {}
-                    _update_current_pointer(
-                        selected_id, _ontology_hash(loaded)
+            with st.expander("回滚到此版本"):
+                st.warning(
+                    "回滚将用该版本替换当前本体；原始数据表会清空"
+                    "（防止建模页重新生成覆盖回滚结果），问答历史保留。"
+                )
+                if st.button("确认回滚", type="primary"):
+                    loaded, error = load_version(selected_id)
+                    if loaded is None:
+                        st.error(f"回滚失败：{error}")
+                    else:
+                        st.session_state.ontology_v2 = loaded
+                        st.session_state.raw_data_v2 = {}
+                        _update_current_pointer(
+                            selected_id, _ontology_hash(loaded)
+                        )
+                        st.success(f"已回滚到 {selected_id}。")
+                        st.rerun()
+
+            # 删除
+            with st.expander("删除此版本"):
+                pointer = read_current_pointer()
+                is_current = bool(
+                    pointer
+                    and str(pointer.get("version_id") or "") == str(selected_id)
+                )
+                if is_current:
+                    st.warning(
+                        f"版本 {selected_id} 是当前绑定版本。删除将同时清除当前指针"
+                        "并清空会话中的本体与原始数据（刷新后不再自动恢复）。"
                     )
-                    st.success(f"已回滚到 {selected_id}。")
-                    st.rerun()
+                else:
+                    st.warning(
+                        f"删除版本 {selected_id} 将永久移除其快照文件，不可恢复。"
+                    )
+                if st.button("确认删除", key="v4_delete_version"):
+                    ok, error = delete_version(selected_id)
+                    if ok:
+                        if is_current:
+                            st.session_state.ontology_v2 = None
+                            st.session_state.raw_data_v2 = {}
+                            st.session_state.source_kinds_v2 = {}
+                            st.session_state.messages_v2 = []
+                            st.session_state.restored_version_id = None
+                            st.session_state.design_spec_v2 = None
+                            st.session_state.table_meta_v2 = {}
+                            st.session_state.table_meta_fp_v2 = ""
+                            st.success(
+                                f"版本 {selected_id} 及当前绑定已删除，会话本体已清空。"
+                            )
+                        else:
+                            st.success(f"版本 {selected_id} 已删除。")
+                        st.rerun()
+                    else:
+                        st.error(error or "删除失败。")
 
     with c2:
         # ---- 差异比较 ----
@@ -4421,7 +4389,7 @@ def render_versions() -> None:
             diff_b = st.selectbox(
                 "版本 B（新）", version_ids, index=0, key="v4_diff_b"
             )
-            if diff_a != diff_b and st.button("🔍 比较差异"):
+            if diff_a != diff_b and st.button("比较差异"):
                 diff = diff_versions(diff_a, diff_b)
                 sections = [
                     ("实体类型（Schema）", diff["object_types"]),
@@ -4459,13 +4427,14 @@ def render_versions() -> None:
 # 页面导航
 # ---------------------------------------------------------------------
 pages = [
-    st.Page(render_overview, title="🏠 Pipeline 总览", default=True),
-    st.Page(render_data_source, title="📥 数据源"),
-    st.Page(render_modeling, title="🏗️ 本体建模"),
-    st.Page(render_mapping_workbench, title="🧩 映射工作台"),
-    st.Page(render_qa, title="💬 智能问答"),
-    st.Page(render_evaluation, title="🧪 问题测评"),
-    st.Page(render_versions, title="🗂️ 版本管理"),
+    st.Page(render_overview, title="Pipeline 总览", default=True),
+    st.Page(render_data_source, title="数据源"),
+    st.Page(render_modeling, title="本体建模"),
+    st.Page(render_mapping_workbench, title="映射工作台"),
+    st.Page(render_graph_workbench, title="知识图谱工作台"),
+    st.Page(render_qa, title="智能问答"),
+    st.Page(render_evaluation, title="问题测评"),
+    st.Page(render_versions, title="版本管理"),
 ]
 
 pg = st.navigation(pages)

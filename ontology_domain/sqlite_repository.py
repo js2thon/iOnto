@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -127,6 +128,21 @@ class SQLiteOntologyRepository:
                     created_at TEXT NOT NULL,
                     UNIQUE (ontology_id, ontology_version)
                 );
+                CREATE TABLE IF NOT EXISTS edit_proposals (
+                    proposal_id TEXT PRIMARY KEY,
+                    ontology_id TEXT NOT NULL,
+                    ontology_version INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    plan_json TEXT NOT NULL,
+                    plan_checksum TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    diff_json TEXT,
+                    created_at TEXT NOT NULL,
+                    reviewed_at TEXT,
+                    applied_run_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_edit_proposals_ontology
+                    ON edit_proposals (ontology_id, ontology_version, status, created_at);
             """)
 
     def save_schema(self, schema: OntologySchema) -> Dict[str, Any]:
@@ -364,3 +380,144 @@ class SQLiteOntologyRepository:
                 FROM release_bundles WHERE ontology_id=? ORDER BY ontology_version
             """, (ontology_id,)).fetchall()
         return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Edit proposals (canvas / LLM gated write path)
+    # ------------------------------------------------------------------
+
+    def save_edit_proposal(
+        self, ontology_id: str, ontology_version: int, plan: Dict[str, Any],
+        *, source: str = "canvas", diff: Optional[Dict[str, Any]] = None,
+        proposal_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stage a validated edit plan as a pending proposal."""
+        proposal_id = proposal_id or f"proposal:{uuid.uuid4()}"
+        plan_json = _canonical_json(plan)
+        checksum = _sha256(plan_json)
+        now = _now()
+        with self._connect() as db:
+            db.execute("""
+                INSERT INTO edit_proposals
+                    (proposal_id, ontology_id, ontology_version, source,
+                     plan_json, plan_checksum, status, diff_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+            """, (proposal_id, ontology_id, ontology_version, source,
+                  plan_json, checksum, _canonical_json(diff) if diff else None, now))
+        return {"proposal_id": proposal_id, "status": "pending", "plan_checksum": checksum}
+
+    def list_edit_proposals(
+        self, ontology_id: str, ontology_version: int, *, status: Optional[str] = None,
+        limit: int = 50,
+    ) -> list[Dict[str, Any]]:
+        query = """
+            SELECT proposal_id, source, status, plan_checksum, created_at,
+                   reviewed_at, applied_run_id
+            FROM edit_proposals
+            WHERE ontology_id=? AND ontology_version=?
+        """
+        params: list[Any] = [ontology_id, ontology_version]
+        if status:
+            query += " AND status=?"
+            params.append(status)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 500)))
+        with self._connect() as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def load_edit_proposal(self, proposal_id: str) -> Dict[str, Any]:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM edit_proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+        if row is None:
+            raise RepositoryError(f"Edit proposal not found: {proposal_id}")
+        if _sha256(row["plan_json"]) != row["plan_checksum"]:
+            raise RepositoryError("Stored edit proposal checksum mismatch")
+        proposal = json.loads(row["plan_json"])
+        proposal["proposal_id"] = row["proposal_id"]
+        proposal["status"] = row["status"]
+        proposal["source"] = row["source"]
+        proposal["plan_checksum"] = row["plan_checksum"]
+        proposal["diff"] = json.loads(row["diff_json"]) if row["diff_json"] else None
+        proposal["created_at"] = row["created_at"]
+        proposal["reviewed_at"] = row["reviewed_at"]
+        proposal["applied_run_id"] = row["applied_run_id"]
+        return proposal
+
+    def set_edit_proposal_status(
+        self, proposal_id: str, status: str, *, applied_run_id: Optional[str] = None,
+    ) -> None:
+        if status not in {"pending", "approved", "rejected", "applied"}:
+            raise RepositoryError(f"Unsupported edit proposal status: {status}")
+        now = _now()
+        with self._connect() as db:
+            current = db.execute(
+                "SELECT status FROM edit_proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+            if current is None:
+                raise RepositoryError(f"Edit proposal not found: {proposal_id}")
+            if current["status"] != "pending":
+                raise RepositoryError(
+                    f"Proposal {proposal_id} is {current['status']}; only pending proposals can transition"
+                )
+            db.execute("""
+                UPDATE edit_proposals
+                SET status=?, reviewed_at=?, applied_run_id=?
+                WHERE proposal_id=?
+            """, (status, now, applied_run_id, proposal_id))
+
+    def save_agent_edit_run(self, schema: OntologySchema, result: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist an applied edit plan as a mapping run (kind=agent_edit).
+
+        The synthetic run satisfies the instance_lineage foreign key; the
+        plan checksum travels in the run result and in instance metadata.
+        """
+        run_id = str(result.get("run_id") or "")
+        if not run_id:
+            raise RepositoryError("Agent edit run must have a run_id")
+        if result.get("ontology_id") != schema.ontology_id or result.get("ontology_version") != schema.version:
+            raise RepositoryError("Agent edit run ontology/version does not match supplied Schema")
+        instances = result.get("instances") or {}
+        summary = {key: value for key, value in result.items() if key != "instances"}
+        summary["instances"] = {
+            iid: _json_default(inst) for iid, inst in instances.items()
+        }
+        payload = _canonical_json(summary)
+        checksum = _sha256(payload)
+        status = "succeeded" if result.get("success") else "failed"
+        now = _now()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""
+                INSERT INTO mapping_runs
+                    (run_id, ontology_id, ontology_version, status, result_json, result_checksum, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (run_id, schema.ontology_id, schema.version, status, payload, checksum, now))
+            for instance_id, instance in instances.items():
+                instance_json = _canonical_json(instance)
+                db.execute("""
+                    INSERT INTO ontology_instances
+                        (ontology_id, ontology_version, instance_id, object_type_id, instance_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ontology_id, ontology_version, instance_id) DO UPDATE SET
+                        object_type_id=excluded.object_type_id,
+                        instance_json=excluded.instance_json,
+                        created_at=excluded.created_at
+                """, (schema.ontology_id, schema.version, instance_id, instance.object_type_id, instance_json, now))
+                lineage_json = _canonical_json(instance.lineage)
+                db.execute("""
+                    INSERT OR REPLACE INTO instance_lineage
+                        (ontology_id, ontology_version, instance_id, mapping_run_id, lineage_json)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (schema.ontology_id, schema.version, instance_id, run_id, lineage_json))
+            for removed_id in result.get("removed") or []:
+                db.execute("""
+                    DELETE FROM ontology_instances
+                    WHERE ontology_id=? AND ontology_version=? AND instance_id=?
+                """, (schema.ontology_id, schema.version, removed_id))
+                db.execute("""
+                    DELETE FROM instance_lineage
+                    WHERE ontology_id=? AND ontology_version=? AND instance_id=?
+                """, (schema.ontology_id, schema.version, removed_id))
+        return {"run_id": run_id, "status": status, "instance_count": len(instances), "checksum": checksum}
