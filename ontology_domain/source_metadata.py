@@ -141,6 +141,13 @@ def validate_source_metadata(metadata: Dict[str, Dict[str, Any]]) -> Dict[str, A
             source_col = str(fk.get("source_column") or "")
             target_table = str(fk.get("target_table") or "")
             target_col = str(fk.get("target_column") or "")
+            ratio = fk.get("match_ratio")
+            if ratio is not None:
+                try:
+                    if not 0 <= float(ratio) <= 1:
+                        errors.append(f"{table_name}: FK match_ratio must be between 0 and 1")
+                except (TypeError, ValueError):
+                    errors.append(f"{table_name}: FK match_ratio must be numeric")
             if source_col not in names: errors.append(f"{table_name}: FK source column {source_col!r} does not exist")
             target = metadata.get(target_table)
             if target is None:
@@ -279,6 +286,10 @@ def merge_metadata_edits(
         pk = merged[table].get("primary_key")
         if pk and pk in rename_map:
             merged[table]["primary_key"] = rename_map[pk]
+        merged[table]["primary_key_columns"] = [
+            rename_map.get(column, column)
+            for column in (merged[table].get("primary_key_columns") or ([pk] if pk else []))
+        ]
 
         # 列重命名同步本表外键的 source_column
         for fk in merged[table].get("foreign_keys") or []:
