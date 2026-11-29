@@ -123,6 +123,20 @@ class SourceMetadataQualityTests(unittest.TestCase):
         self.assertEqual(merged["departments"]["primary_key_columns"], ["department_id", "tenant_id"])
         self.assertEqual(merged["employees"]["foreign_keys"][0]["target_column"], "department_id")
 
+    def test_business_object_key_and_name_are_editable_and_fingerprinted(self):
+        base = {"customers": {
+            "source_id": "crm",
+            "columns": [{"name": "id", "kind": "integer"}],
+            "foreign_keys": [],
+        }}
+        edited = merge_metadata_edits(base, {"customers": {
+            "business_object_key": "enterprise.customer",
+            "business_object_name": "客户",
+        }})
+        self.assertEqual("enterprise.customer", edited["customers"]["business_object_key"])
+        self.assertEqual("客户", edited["customers"]["business_object_name"])
+        self.assertNotEqual(source_metadata_fingerprint(base), source_metadata_fingerprint(edited))
+
     def test_ambiguous_pk_is_not_guessed(self):
         table = AutogenTable(
             table="records",
