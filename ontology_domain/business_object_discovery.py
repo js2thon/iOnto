@@ -9,11 +9,11 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, List
 
 
 def _token(value: str) -> str:
-    value = re.sub(r"([a-z0-9])([A-Z])", r"\\1_\\2", str(value or ""))
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(value or ""))
     value = re.sub(r"[^0-9a-zA-Z一-鿿]+", "_", value).strip("_").lower()
     for suffix in ("_table", "_info", "_detail", "_details", "_master", "_data"):
         if value.endswith(suffix):
@@ -60,6 +60,7 @@ def discover_business_objects(tables: Dict[str, Any]) -> Dict[str, Any]:
             "business_object_name": business_name,
             "explicit_key": explicit_key,
             "identity_columns": identity_cols,
+            "primary_key_source": str(getattr(table, "primary_key_source", "") or ""),
             "description": str(getattr(table, "description", "") or ""),
             "columns": list(getattr(table, "columns", []) or []),
             "foreign_keys": list(getattr(table, "foreign_keys", []) or []),
@@ -118,7 +119,7 @@ def discover_business_objects(tables: Dict[str, Any]) -> Dict[str, Any]:
                 identities.append({
                     "source_id": m["source_id"], "table": m["table"],
                     "columns": list(m["identity_columns"]),
-                    "declared": bool(getattr(next(t for t in tables.values() if t.table == m["table"]), "primary_key_source", "")),
+                    "declared": bool(m["primary_key_source"]),
                 })
             table_to_candidate[_source_table_key(m)] = candidate_id
         property_candidates = []
