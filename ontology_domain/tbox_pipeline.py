@@ -7,6 +7,7 @@ Orchestrates:
   4. optional profile-aware LLM semantic enrichment (suggestions only)
   5. optional apply of accepted suggestions
   6. schema validation
+  7. optional SQLite persistence (versioned)
 
 UI and Streamlit pages should call run_tbox_pipeline() instead of
 wiring these steps ad hoc.
@@ -18,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from .models import OntologySchema
 from .schema_autogen import (
+    AutogenForeignKey,
     AutogenTable,
     DEFAULT_FK_MATCH_RATIO_MIN,
     build_schema_from_metadata,
@@ -40,6 +42,7 @@ class TBoxPipelineResult:
     applied_count: int = 0
     steps: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    source: str = ""  # source_metadata | profiling | modeling | mixed
 
 
 def normalize_tables(
@@ -55,6 +58,90 @@ def normalize_tables(
     return {}
 
 
+def overlay_modeling_relationships(
+    tables: Dict[str, AutogenTable],
+    link_types: Dict[str, Any],
+) -> Dict[str, AutogenTable]:
+    """Merge modeling-page relationships into AutogenTable FK lists.
+
+    ``link_types`` entries look like legacy Ontology.link_types values:
+    ``{source, target, source_property, target_property, ...}``.
+    Does not remove existing FKs; appends modeling edges when endpoints exist.
+    """
+    if not tables or not link_types:
+        return tables
+    out = dict(tables)
+    for _name, link_info in (link_types or {}).items():
+        if not isinstance(link_info, dict):
+            continue
+        source = str(link_info.get("source") or "")
+        target = str(link_info.get("target") or "")
+        if source not in out or target not in out:
+            continue
+        sc = str(link_info.get("source_property") or "")
+        tc = str(link_info.get("target_property") or "")
+        if not sc:
+            continue
+        # Avoid exact duplicate edges
+        existing = {
+            (fk.source_column, fk.target_table, fk.target_column)
+            for fk in (out[source].foreign_keys or [])
+        }
+        key = (sc, target, tc)
+        if key in existing:
+            continue
+        fks = list(out[source].foreign_keys or [])
+        fks.append(AutogenForeignKey(
+            source_table=source,
+            source_column=sc,
+            target_table=target,
+            target_column=tc or "id",
+            rule="modeling",
+            match_ratio=1.0,
+        ))
+        # dataclasses may be frozen? AutogenTable is not frozen — reassign
+        t = out[source]
+        out[source] = AutogenTable(
+            table=t.table,
+            columns=list(t.columns),
+            description=t.description,
+            primary_key=t.primary_key,
+            primary_key_columns=list(t.primary_key_columns),
+            foreign_keys=fks,
+            source_kind=t.source_kind,
+            row_count=t.row_count,
+        )
+    return out
+
+
+def apply_ontology_identity_overrides(
+    tables: Dict[str, AutogenTable],
+    object_types: Dict[str, Any],
+) -> Dict[str, AutogenTable]:
+    """Prefer modeling-confirmed primary keys when type name matches a table."""
+    if not tables or not object_types:
+        return tables
+    out = dict(tables)
+    for type_name, info in object_types.items():
+        if type_name not in out or not isinstance(info, dict):
+            continue
+        pk = info.get("primary_key")
+        if not pk:
+            continue
+        t = out[type_name]
+        out[type_name] = AutogenTable(
+            table=t.table,
+            columns=list(t.columns),
+            description=t.description or str(info.get("description") or ""),
+            primary_key=str(pk),
+            primary_key_columns=[str(pk)],
+            foreign_keys=list(t.foreign_keys),
+            source_kind=t.source_kind,
+            row_count=t.row_count,
+        )
+    return out
+
+
 def run_tbox_pipeline(
     *,
     source_metadata: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -67,25 +154,29 @@ def run_tbox_pipeline(
     llm_model: str = "",
     auto_apply_suggestions: bool = False,
     accepted_tables: Optional[Dict[str, Dict[str, bool]]] = None,
+    repository: Any = None,
+    persist: bool = False,
+    source_label: str = "",
 ) -> TBoxPipelineResult:
     """Run the full Data-Source → TBox pipeline.
 
-    Parameters
-    ----------
-    source_metadata
-        Output of source_metadata.extract_source_metadata (or edited workspace JSON).
-    autogen_tables
-        Pre-built AutogenTable dict; wins over source_metadata when both given.
-    llm_client / llm_model
-        Optional OpenAI-compatible client for semantic enrichment.
-    auto_apply_suggestions
-        When True, apply all suggestions immediately (useful for batch/CI).
-        Production UI should keep this False and show a review step.
-    accepted_tables
-        Selective accept mask for apply_suggestions; only used when applying.
+    When ``persist`` is True and ``repository`` is provided, the schema is
+    saved with ``version = max(existing)+1`` (ignoring the ``version`` arg
+    for the persisted copy so releases are never overwritten).
     """
     steps: List[str] = []
     warnings: List[str] = []
+
+    source = source_label
+    if not source:
+        if autogen_tables and source_metadata:
+            source = "mixed"
+        elif source_metadata:
+            source = "source_metadata"
+        elif autogen_tables:
+            source = "profiling"
+        else:
+            source = "unknown"
 
     tables = normalize_tables(
         source_metadata=source_metadata,
@@ -96,10 +187,16 @@ def run_tbox_pipeline(
     steps.append(f"normalize:{len(tables)}_tables")
 
     oid = ontology_id or legacy_ontology_id()
+    next_version = version
+    if persist and repository is not None:
+        versions = repository.list_schema_versions(oid)
+        next_version = max([int(v["version"]) for v in versions] + [0]) + 1
+        steps.append(f"persist_version:{next_version}")
+
     schema = build_schema_from_metadata(
         tables,
         ontology_id=oid,
-        version=version,
+        version=next_version,
         fk_match_ratio_min=fk_match_ratio_min,
         detect_junction_tables=detect_junction_tables,
     )
@@ -129,11 +226,17 @@ def run_tbox_pipeline(
 
     errors = schema.validate()
     if errors:
-        # Soft warning — callers may still inspect the schema
         warnings.append("schema_validate:" + "; ".join(errors[:5]))
         steps.append("validate:failed")
     else:
         steps.append("validate:ok")
+
+    if persist and repository is not None:
+        repository.save_schema(schema)
+        steps.append("saved")
+
+    schema.metadata["tbox_source"] = source
+    schema.metadata["tbox_steps"] = list(steps)
 
     return TBoxPipelineResult(
         schema=schema,
@@ -142,4 +245,5 @@ def run_tbox_pipeline(
         applied_count=applied,
         steps=steps,
         warnings=warnings,
+        source=source,
     )

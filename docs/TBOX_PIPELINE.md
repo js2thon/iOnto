@@ -43,3 +43,14 @@ Suggestions never mutate the schema until `apply_suggestions` (or `auto_apply_su
 ```bash
 python -m unittest tests.test_tbox_pipeline -v
 ```
+
+
+## UI wiring (Studio)
+
+Streamlit entry points call `run_tbox_pipeline` via:
+
+- `_autogenerate_v5_schema` after data load (prefers `source_metadata_v2`)
+- metadata save on the Data Source page (re-runs TBox)
+- `_autogenerate_v5_schema_from_ontology` after design rebuild (metadata + modeling overlays)
+
+Status is stored in `st.session_state.v5_tbox_status` and shown on Modeling / Mapping / Graph pages.

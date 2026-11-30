@@ -2536,125 +2536,201 @@ def _commit_raw_data(
         return str(exc)
 
 
+def _record_tbox_status(
+    *,
+    ok: bool,
+    source: str = "",
+    steps: Optional[List[str]] = None,
+    warnings: Optional[List[str]] = None,
+    error: str = "",
+    version: Optional[int] = None,
+) -> None:
+    """记录最近一次 TBox 生成结果，供建模/映射/图谱页展示。"""
+    st.session_state.v5_tbox_status = {
+        "ok": ok,
+        "source": source,
+        "steps": list(steps or []),
+        "warnings": list(warnings or []),
+        "error": error or "",
+        "version": version,
+    }
+
+
+def _render_tbox_status_caption() -> None:
+    """在映射/图谱等工作台展示当前 TBox 来源与健康状态。"""
+    status = st.session_state.get("v5_tbox_status") or {}
+    schema = st.session_state.get("v5_autogen_schema")
+    if not status and schema is None:
+        return
+    source = status.get("source") or (schema.metadata.get("tbox_source") if schema else "")
+    version = status.get("version")
+    if version is None and schema is not None:
+        version = schema.version
+    if status.get("ok") is False:
+        st.error(
+            "V5 TBox 生成失败"
+            + (f"：{status.get('error')}" if status.get("error") else "。")
+            + " Legacy 本体仍可用；映射/图谱可能使用旧版 Schema。"
+        )
+        return
+    parts = []
+    if source:
+        parts.append(f"来源={source}")
+    if version is not None:
+        parts.append(f"v{version}")
+    warns = status.get("warnings") or []
+    caption = "TBox " + " · ".join(parts) if parts else "TBox 已就绪"
+    if warns:
+        caption += f" · 警告 {len(warns)} 条"
+    st.caption(caption)
+    if warns:
+        with st.expander("TBox 警告", expanded=False):
+            for w in warns[:10]:
+                st.write(f"- {w}")
+
+
 def _autogenerate_v5_schema(
     preview_data: Dict[str, pd.DataFrame], source_kind: str
 ) -> None:
-    """从元数据自动生成 V5 Schema 并持久化（知识图谱工作台 TBox 数据源）。
+    """从统一流水线生成 V5 Schema 并持久化。
 
-    PG 路径用表/列注释 + FK 约束；文件路径用画像元数据 + 值集命中率。
-    失败静默（建模页的 legacy 流程不受影响），结果缓存到 session。
+    优先使用会话内已编辑的 ``source_metadata_v2``（含描述/主键/样本）；
+    缺失时回退到 profiling / PG 目录构建 AutogenTable。
+    失败时写入 ``v5_tbox_status`` 并可见提示，不阻断 Legacy 建模。
     """
     try:
         from ontology_domain.schema_autogen import (
-            AutogenColumn, AutogenForeignKey, AutogenTable,
-            autogen_tables_from_table_metas, autogenerate_and_persist,
+            autogen_tables_from_table_metas,
         )
         from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+        from ontology_domain.tbox_pipeline import run_tbox_pipeline
         from ontology_modeling import extract_table_metas
 
-        pg_metadata = st.session_state.get("pg_table_metadata_v2") or {}
-        tables: Dict[str, AutogenTable] = {}
-        if source_kind == "postgresql" and pg_metadata:
-            for table_name, meta in pg_metadata.items():
-                if table_name not in preview_data:
-                    continue
-                columns = [
-                    AutogenColumn(
-                        name=col_name,
-                        kind=col_info.get("kind", "text"),
-                        description=col_info.get("description", ""),
-                        nullable=col_info.get("nullable", True),
-                    )
-                    for col_name, col_info in (meta.get("columns") or {}).items()
-                ]
-                foreign_keys = [
-                    AutogenForeignKey(
-                        source_table=table_name,
-                        source_column=fk["source_column"],
-                        target_table=fk["target_table"],
-                        target_column=fk["target_column"],
-                        rule="PG外键约束",
-                        constraint_name=fk.get("constraint_name"),
-                    )
-                    for fk in (meta.get("foreign_keys") or [])
-                    if fk.get("target_table") in preview_data
-                ]
-                tables[table_name] = AutogenTable(
-                    table=table_name,
-                    columns=columns,
-                    description=meta.get("description", ""),
-                    primary_key=meta.get("primary_key"),
-                    foreign_keys=foreign_keys,
-                )
-        else:
+        source_metadata = st.session_state.get("source_metadata_v2") or {}
+        # 只保留当前已加载表
+        if source_metadata and preview_data:
+            source_metadata = {
+                k: v for k, v in source_metadata.items() if k in preview_data
+            }
+
+        autogen_tables = None
+        source_label = "source_metadata"
+        if not source_metadata:
+            source_label = "profiling"
             metas = extract_table_metas(
                 preview_data,
                 st.session_state.get("source_kinds_v2") or {},
                 st.session_state.get("pg_column_kinds_v2") or {},
             )
-            tables = autogen_tables_from_table_metas(metas)
+            autogen_tables = autogen_tables_from_table_metas(metas)
 
-        if not tables:
-            return
         repository = SQLiteOntologyRepository()
-        schema = autogenerate_and_persist(tables, repository)
-        st.session_state.v5_autogen_schema = schema
-    except Exception:
-        # 自动生成是增强路径，不阻断主流程。
+        result = run_tbox_pipeline(
+            source_metadata=source_metadata or None,
+            autogen_tables=autogen_tables,
+            repository=repository,
+            persist=True,
+            source_label=source_label,
+        )
+        st.session_state.v5_autogen_schema = result.schema
+        # 映射工作台应重新绑定新 TBox
+        st.session_state.pop("v5_mapping_schema", None)
+        st.session_state.pop("v5_mapping_source_fingerprint", None)
+        _record_tbox_status(
+            ok=True,
+            source=result.source,
+            steps=result.steps,
+            warnings=result.warnings,
+            version=result.schema.version,
+        )
+    except Exception as exc:
         st.session_state.pop("v5_autogen_schema", None)
+        _record_tbox_status(ok=False, error=str(exc), source="pipeline")
 
 
 def _autogenerate_v5_schema_from_ontology(ontology: "Ontology") -> None:
-    """建模页重建本体后同步刷新 V5 autogen schema（TBox 联动）。
+    """建模页重建本体后同步刷新 V5 TBox。
 
-    从 legacy Ontology 的 object_types/link_types 直接转换（含设计页的
-    类型改名、列子集、手动关系），保证知识图谱工作台 TBox 与建模结果
-    一致；主键/描述取自 legacy 结构。
+    以 source_metadata（列类型/描述/样本）为底，叠加上建模确认的主键与关系，
+    避免从 legacy Ontology 反推时丢掉画像信息。
     """
     try:
         from ontology_domain.schema_autogen import (
-            AutogenColumn, AutogenForeignKey, AutogenTable,
-            autogenerate_and_persist,
+            AutogenColumn, AutogenTable,
+            autogen_tables_from_table_metas,
+            source_metadata_to_autogen_tables,
         )
         from ontology_domain.sqlite_repository import SQLiteOntologyRepository
+        from ontology_domain.tbox_pipeline import (
+            apply_ontology_identity_overrides,
+            overlay_modeling_relationships,
+            run_tbox_pipeline,
+        )
+        from ontology_modeling import extract_table_metas
 
-        tables: Dict[str, AutogenTable] = {}
-        for type_name, info in ontology.object_types.items():
-            prop_names = list(info.get("properties") or [])
-            pk = info.get("primary_key")
-            if pk and pk not in prop_names:
-                prop_names.insert(0, pk)
-            columns = [AutogenColumn(name=str(p)) for p in prop_names]
-            tables[type_name] = AutogenTable(
-                table=type_name,
-                columns=columns,
-                description=str(info.get("description") or ""),
-                primary_key=pk,
+        raw_data = st.session_state.get("raw_data_v2") or {}
+        source_metadata = st.session_state.get("source_metadata_v2") or {}
+        if source_metadata and raw_data:
+            source_metadata = {
+                k: v for k, v in source_metadata.items() if k in raw_data
+            }
+
+        if source_metadata:
+            tables = source_metadata_to_autogen_tables(source_metadata)
+            source_label = "source_metadata+modeling"
+        elif raw_data:
+            metas = extract_table_metas(
+                raw_data,
+                st.session_state.get("source_kinds_v2") or {},
+                st.session_state.get("pg_column_kinds_v2") or {},
             )
-        for link_name, link_info in ontology.link_types.items():
-            source = link_info.get("source")
-            target = link_info.get("target")
-            if source not in tables or target not in tables:
-                continue
-            tables[source].foreign_keys.append(AutogenForeignKey(
-                source_table=source,
-                source_column=str(link_info.get("source_property") or ""),
-                target_table=target,
-                target_column=str(link_info.get("target_property") or ""),
-                rule="建模关系",
-            ))
+            tables = autogen_tables_from_table_metas(metas)
+            source_label = "profiling+modeling"
+        else:
+            # 无数据时退化为薄表（仅结构）
+            tables = {}
+            for type_name, info in ontology.object_types.items():
+                prop_names = list(info.get("properties") or [])
+                pk = info.get("primary_key")
+                if pk and pk not in prop_names:
+                    prop_names.insert(0, pk)
+                tables[type_name] = AutogenTable(
+                    table=type_name,
+                    columns=[AutogenColumn(name=str(p)) for p in prop_names],
+                    description=str(info.get("description") or ""),
+                    primary_key=pk,
+                    primary_key_columns=[pk] if pk else [],
+                )
+            source_label = "modeling"
+
+        tables = apply_ontology_identity_overrides(tables, ontology.object_types)
+        tables = overlay_modeling_relationships(tables, ontology.link_types)
+
         if not tables:
             return
+
         repository = SQLiteOntologyRepository()
-        schema = autogenerate_and_persist(tables, repository)
-        st.session_state.v5_autogen_schema = schema
-        # 建模重建后 TBox 已变，映射工作台的旧 schema 失效
+        result = run_tbox_pipeline(
+            autogen_tables=tables,
+            repository=repository,
+            persist=True,
+            source_label=source_label,
+        )
+        st.session_state.v5_autogen_schema = result.schema
         st.session_state.pop("v5_mapping_schema", None)
         st.session_state.pop("v5_mapping_source_fingerprint", None)
         st.session_state.pop("v5_mapping_source_changed", None)
-        st.session_state.pop("v5_mapping_schema_source", None)
-    except Exception:
+        _record_tbox_status(
+            ok=True,
+            source=result.source,
+            steps=result.steps,
+            warnings=result.warnings,
+            version=result.schema.version,
+        )
+    except Exception as exc:
         st.session_state.pop("v5_autogen_schema", None)
+        _record_tbox_status(ok=False, error=str(exc), source="modeling")
+
 
 
 def render_data_source() -> None:
@@ -3183,6 +3259,26 @@ def _render_source_metadata_panel() -> None:
                     if meta.get("primary_key"):
                         st.session_state.pk_config[table] = meta["primary_key"]
                 st.success("元数据已保存到 ontology_workspace/source_metadata.json。")
+                # P0：元数据变更后立即重跑 TBox 流水线
+                try:
+                    raw = st.session_state.get("raw_data_v2") or {}
+                    kinds = st.session_state.get("source_kinds_v2") or {}
+                    sk = next(iter(kinds.values()), "file") if kinds else "file"
+                    if raw:
+                        _autogenerate_v5_schema(raw, sk)
+                        status = st.session_state.get("v5_tbox_status") or {}
+                        if status.get("ok"):
+                            st.info(
+                                f"已根据元数据重新生成 V5 TBox"
+                                f"（v{status.get('version', '?')}，来源={status.get('source')}）。"
+                            )
+                        else:
+                            st.warning(
+                                "元数据已保存，但 TBox 重生成失败："
+                                f"{status.get('error') or '未知错误'}"
+                            )
+                except Exception as tbox_exc:
+                    st.warning(f"元数据已保存，TBox 重生成异常：{tbox_exc}")
             except Exception as exc:
                 st.error(f"保存失败：{exc}")
 
@@ -3749,7 +3845,10 @@ def _render_semantic_enrichment_panel(raw_data: Dict[str, pd.DataFrame]) -> None
                     repository = SQLiteOntologyRepository()
                     repository.save_schema(schema)
                     st.session_state.v5_autogen_schema = schema
-                    st.success(f"已合入 {modified} 个业务对象的语义增强。")
+                    st.success(
+                        f"已合入 {modified} 个业务对象的语义增强（写入 V5 TBox）。"
+                        "智能问答仍使用 Legacy 运行时；标签/定义以知识图谱与映射工作台为准。"
+                    )
                 else:
                     st.info("没有可合入的建议。")
             except Exception as exc:
@@ -3844,10 +3943,9 @@ def render_modeling() -> None:
     # ---- 已有本体：展示结果 ----
     st.subheader("本体建模结果")
 
-    tabs = st.tabs([
-        "概览", "业务对象关系图", "Schema 图谱", "实例图谱",
-        "关系分析", "质量检测", "Action", "导出",
-    ])
+    _render_tbox_status_caption()
+
+    tabs = st.tabs(["概览", "Schema 图谱"])
 
     # 概览
     with tabs[0]:
@@ -3879,39 +3977,8 @@ def render_modeling() -> None:
                 use_container_width=True,
             )
 
-    # 业务对象关系图（WebVOWL 风格 D3 力导向，T-Box/A-Box 画布内切换）
-    with tabs[1]:
-        # T-Box 实时预览：设计规格优先，未物化的类型/关系按空实例展示
-        spec = st.session_state.design_spec_v2
-        if spec is not None and (spec.types or spec.links):
-            preview = preview_ontology_from_spec(spec, ontology)
-            if preview.object_types:
-                raw_data = st.session_state.raw_data_v2 or {}
-                table_metas = _ensure_table_metas(raw_data) if raw_data else {}
-                st.caption(
-                    "实时预览设计规格（未点「按设计生成本体」时，新增/修改的"
-                    "业务对象与关系以空实例展示）。"
-                )
-                st.components.v1.html(
-                    create_ontology_graph(preview, table_metas),
-                    height=740,
-                    scrolling=True,
-                )
-            else:
-                st.warning("暂无本体结构。")
-        elif ontology.object_types:
-            raw_data = st.session_state.raw_data_v2 or {}
-            table_metas = _ensure_table_metas(raw_data) if raw_data else {}
-            st.components.v1.html(
-                create_ontology_graph(ontology, table_metas),
-                height=740,
-                scrolling=True,
-            )
-        else:
-            st.warning("暂无本体结构。")
-
     # Schema 图谱
-    with tabs[2]:
+    with tabs[1]:
         if ontology.object_types:
             st.components.v1.html(
                 create_schema_graph(ontology),
@@ -3921,278 +3988,6 @@ def render_modeling() -> None:
         else:
             st.warning("暂无本体结构。")
 
-    # 实例图谱
-    with tabs[3]:
-        all_types = list(ontology.object_types.keys())
-        c1, c2, c3 = st.columns([2, 1, 1])
-        with c1:
-            selected_types = st.multiselect(
-                "实体类型过滤",
-                all_types,
-                default=all_types,
-                key="v2_graph_types",
-            )
-        with c2:
-            max_nodes = st.number_input(
-                "最大节点数", min_value=10, max_value=10000,
-                value=500, step=50,
-            )
-        with c3:
-            physics = st.checkbox("动态布局", value=True)
-
-        search_text = st.text_input(
-            "实体搜索（支持主键或属性关键词）",
-            key="v2_graph_search",
-        )
-
-        focus_candidates = [
-            node for node, attrs in ontology.links.nodes(data=True)
-            if attrs.get("type") in selected_types
-        ]
-        focus_options = ["不指定焦点"] + focus_candidates
-        focus_node = st.selectbox(
-            "焦点实体（可选，展开邻居）",
-            focus_options,
-            key="v2_focus_node",
-        )
-        hops = st.radio(
-            "邻居展开层数", [1, 2, 3], horizontal=True, index=0
-        )
-
-        if selected_types:
-            graph_html, shown_nodes, shown_edges, truncated = create_instance_graph(
-                ontology,
-                selected_types=selected_types,
-                max_nodes=int(max_nodes),
-                search_text=search_text,
-                focus_node=None if focus_node == "不指定焦点" else focus_node,
-                hops=int(hops),
-                physics=physics,
-            )
-            m1, m2, m3 = st.columns(3)
-            m1.metric("当前显示节点", shown_nodes)
-            m2.metric("当前显示关系", shown_edges)
-            m3.metric("全量节点", ontology.links.number_of_nodes())
-
-            if truncated:
-                st.warning(
-                    "当前图谱节点超过显示上限，已截断部分节点。"
-                    "可提高最大节点数或缩小筛选范围。"
-                )
-            st.components.v1.html(graph_html, height=760, scrolling=True)
-        else:
-            st.warning("请至少选择一种实体类型。")
-
-    # 关系分析
-    with tabs[4]:
-        st.subheader("实体关联路径查询")
-        node_options = list(ontology.links.nodes)
-        if len(node_options) >= 2:
-            c1, c2 = st.columns(2)
-            with c1:
-                source_node = st.selectbox(
-                    "起点实体", node_options, key="v2_path_source"
-                )
-            with c2:
-                target_node = st.selectbox(
-                    "终点实体", node_options, index=1,
-                    key="v2_path_target",
-                )
-
-            if st.button("查询最短关系路径"):
-                path = find_shortest_path(
-                    ontology, source_node, target_node
-                )
-                if path:
-                    st.success(f"找到路径，共 {len(path) - 1} 条关系边。")
-                    st.code("  →  ".join(path))
-                    path_edges = []
-                    for left, right in zip(path[:-1], path[1:]):
-                        edge_data = ontology.links.get_edge_data(left, right) or {}
-                        relations = [
-                            str(data.get("relation_type", key))
-                            for key, data in edge_data.items()
-                        ]
-                        path_edges.append({
-                            "起点": left,
-                            "关系": ", ".join(relations),
-                            "终点": right,
-                        })
-                    st.dataframe(pd.DataFrame(path_edges), use_container_width=True)
-                else:
-                    st.warning("两个实体之间没有找到关系路径。")
-        else:
-            st.info("至少需要两个实体节点才能进行路径查询。")
-
-        st.subheader("实体邻居查询")
-        if node_options:
-            selected_node = st.selectbox(
-                "选择实体", node_options, key="v2_neighbor_node"
-            )
-            neighbors = set(ontology.links.predecessors(selected_node))
-            neighbors.update(ontology.links.successors(selected_node))
-            st.write(f"直接关联实体：{len(neighbors)} 个")
-            if neighbors:
-                st.dataframe(
-                    pd.DataFrame([
-                        {
-                            "实体": neighbor,
-                            "类型": ontology.links.nodes[neighbor].get("type"),
-                            "方向": (
-                                "指向当前实体"
-                                if ontology.links.has_edge(neighbor, selected_node)
-                                else "由当前实体指向"
-                            ),
-                        }
-                        for neighbor in sorted(neighbors)
-                    ]),
-                    use_container_width=True,
-                )
-
-    # 质量检测
-    with tabs[5]:
-        st.subheader("本体关系质量检查")
-        report = quality_report(ontology)
-        q1, q2, q3, q4 = st.columns(4)
-        q1.metric("实体节点", report["node_count"])
-        q2.metric("关系边", report["edge_count"])
-        q3.metric("孤立节点", len(report["isolated_nodes"]))
-        q4.metric("悬空引用", len(report["dangling_references"]))
-
-        if report["dangling_references"]:
-            st.warning("发现悬空引用：源对象引用的目标主键不存在。")
-            st.dataframe(
-                pd.DataFrame(report["dangling_references"]),
-                use_container_width=True,
-            )
-        else:
-            st.success("未发现悬空引用。")
-
-        if report["isolated_nodes"]:
-            with st.expander("查看孤立节点"):
-                st.write(report["isolated_nodes"][:500])
-        else:
-            st.success("未发现孤立节点。")
-
-        if report["invalid_relation_types"]:
-            st.error(f"无效关系定义：{report['invalid_relation_types']}")
-        if report["self_loops"]:
-            st.warning(f"自环关系数量：{len(report['self_loops'])}")
-            st.write(report["self_loops"][:100])
-        if report["duplicate_edges"]:
-            st.warning(f"重复关系数量：{len(report['duplicate_edges'])}")
-
-    # Action
-    with tabs[6]:
-        st.subheader("业务对象 Action")
-        action_type = st.radio(
-            "操作类型", ["更新对象", "新建对象", "删除对象"],
-            horizontal=True, key="v2_action_type",
-        )
-        type_options = list(ontology.object_types.keys())
-
-        if not type_options:
-            st.info("暂无实体类型。")
-        else:
-            selected_type = st.selectbox(
-                "实体类型", type_options, key="v2_action_entity_type"
-            )
-            pk_field = ontology.object_types[selected_type]["primary_key"]
-            current_objects = ontology.objects.get(selected_type, {})
-
-            if action_type == "更新对象":
-                if not current_objects:
-                    st.info("该类型暂无对象。")
-                else:
-                    selected_pk = st.selectbox(
-                        "选择对象主键", list(current_objects.keys()),
-                        key="v2_update_pk",
-                    )
-                    current = current_objects[selected_pk]
-                    st.json(current)
-                    updates = {}
-                    for prop in ontology.object_types[selected_type]["properties"]:
-                        if prop == pk_field:
-                            continue
-                        old_value = current.get(prop)
-                        new_value = st.text_input(
-                            prop,
-                            value="" if old_value is None else str(old_value),
-                            key=f"v2_update_{selected_type}_{selected_pk}_{prop}",
-                        )
-                        if new_value != ("" if old_value is None else str(old_value)):
-                            updates[prop] = new_value
-
-                    if st.button("执行更新", key="v2_do_update") and updates:
-                        try:
-                            ontology.update_object(
-                                selected_type, selected_pk, updates
-                            )
-                            st.success("更新成功。")
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(str(exc))
-
-            elif action_type == "新建对象":
-                new_data = {}
-                for prop in ontology.object_types[selected_type]["properties"]:
-                    default_value = ""
-                    new_data[prop] = st.text_input(
-                        prop, value=default_value,
-                        key=f"v2_create_{selected_type}_{prop}",
-                    )
-                if st.button("创建对象", key="v2_do_create"):
-                    try:
-                        new_pk = ontology.create_object(selected_type, new_data)
-                        st.success(f"创建成功，主键：{new_pk}")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
-
-            elif action_type == "删除对象":
-                if not current_objects:
-                    st.info("该类型暂无对象。")
-                else:
-                    selected_pk = st.selectbox(
-                        "选择要删除的对象", list(current_objects.keys()),
-                        key="v2_delete_pk",
-                    )
-                    st.warning("删除对象会同时删除图谱中与该对象关联的边。")
-                    if st.button(
-                        "确认删除", type="primary", key="v2_do_delete"
-                    ):
-                        ontology.delete_object(selected_type, selected_pk)
-                        st.success("对象已删除。")
-                        st.rerun()
-
-        if ontology.actions_log:
-            st.subheader("最近 Action 日志")
-            st.json(ontology.actions_log[-10:])
-
-    # 导出
-    with tabs[7]:
-        st.subheader("本体数据导出")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.download_button(
-                "下载 JSON",
-                data=ontology.export_json(),
-                file_name="ontology_v4.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-        with col2:
-            try:
-                owl_data = ontology.export_owl()
-                st.download_button(
-                    "下载 OWL",
-                    data=owl_data,
-                    file_name="ontology_v4.owl",
-                    mime="application/rdf+xml",
-                    use_container_width=True,
-                )
-            except Exception as exc:
-                st.error(f"OWL 导出失败：{exc}")
 
 
 # ---------------------------------------------------------------------

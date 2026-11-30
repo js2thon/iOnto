@@ -106,8 +106,25 @@ def _load_instances(schema: OntologySchema, repository: SQLiteOntologyRepository
     return instances
 
 
+
+def _render_tbox_source_badge() -> None:
+    status = st.session_state.get("v5_tbox_status") or {}
+    schema = st.session_state.get("v5_autogen_schema")
+    if status.get("ok") is False:
+        st.warning(
+            "最近一次 TBox 生成失败"
+            + (f"：{status.get('error')}" if status.get("error") else "")
+            + "。画布可能回退到仓库中的历史 Schema。"
+        )
+        return
+    if schema is not None:
+        src = status.get("source") or schema.metadata.get("tbox_source") or "autogen"
+        st.caption(f"TBox 绑定 · 来源={src} · v{schema.version}")
+
+
 def render_graph_workbench() -> None:
     st.subheader("知识图谱工作台")
+    _render_tbox_source_badge()
 
     legacy_ontology = st.session_state.get("ontology_v2")
     if legacy_ontology is not None and getattr(legacy_ontology, "virtual_source", None) is not None:
