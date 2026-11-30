@@ -3763,19 +3763,38 @@ def _render_semantic_enrichment_panel(raw_data: Dict[str, pd.DataFrame]) -> None
 
         if st.button("生成语义建议", key="enrich_request"):
             if not api_key:
-                st.error("请先在侧边栏配置 LLM API Key。")
+                st.error("请先在侧边栏配置 LLM API Key，并点击「保存 LLM 配置」。")
+            elif not (model_name or "").strip():
+                st.error("请先在侧边栏填写模型名称。")
             else:
                 try:
                     with st.spinner("LLM 正在分析表结构并生成语义建议…"):
-                        metas = extract_table_metas(
-                            raw_data,
-                            st.session_state.get("source_kinds_v2") or {},
-                            st.session_state.get("pg_column_kinds_v2") or {},
+                        from ontology_domain.schema_autogen import (
+                            autogen_tables_from_table_metas,
+                            source_metadata_to_autogen_tables,
                         )
-                        tables = autogen_tables_from_table_metas(metas)
-                        client = _make_llm_client(api_key, base_url)
-                        suggestions = request_suggestions(client, model_name, tables)
-                    st.session_state.v5_enrich_suggestions = suggestions
+                        from ontology_modeling import extract_table_metas
+
+                        source_metadata = st.session_state.get("source_metadata_v2") or {}
+                        if source_metadata and raw_data:
+                            source_metadata = {
+                                k: v for k, v in source_metadata.items() if k in raw_data
+                            }
+                        if source_metadata:
+                            tables = source_metadata_to_autogen_tables(source_metadata)
+                        else:
+                            metas = extract_table_metas(
+                                raw_data,
+                                st.session_state.get("source_kinds_v2") or {},
+                                st.session_state.get("pg_column_kinds_v2") or {},
+                            )
+                            tables = autogen_tables_from_table_metas(metas)
+                        if not tables:
+                            st.error("没有可用于语义增强的表结构，请先在「数据源」加载数据。")
+                        else:
+                            client = _make_llm_client(api_key, base_url)
+                            suggestions = request_suggestions(client, model_name, tables)
+                            st.session_state.v5_enrich_suggestions = suggestions
                 except Exception as exc:
                     st.error(f"语义建议生成失败：{exc}")
 
@@ -3783,7 +3802,12 @@ def _render_semantic_enrichment_panel(raw_data: Dict[str, pd.DataFrame]) -> None
         if not suggestions:
             return
         if suggestions.error:
-            st.warning(f"LLM 建议不可用（已降级为规则结果）：{suggestions.error}")
+            st.warning("LLM 建议不可用（已保留规则生成的 TBox，未写入语义增强）。")
+            st.code(suggestions.error)
+            st.caption(
+                "常见原因：API Key/Base URL/模型名不正确、供应商不支持当前接口、"
+                "模型未按 JSON 返回。请核对侧边栏 LLM 配置后重试。"
+            )
             return
 
         st.success(f"已生成 {len(suggestions.tables)} 个业务对象的语义建议。")

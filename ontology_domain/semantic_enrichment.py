@@ -128,15 +128,48 @@ def _schema_text_from_tables(tables: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _parse_llm_json(raw: str) -> Dict[str, Any]:
+def _extract_json_object(raw: str) -> str:
+    """Best-effort extract of a JSON object from model output."""
+    import re
     text = (raw or "").strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.lower().startswith("json"):
-            text = text[4:]
-        text = text.strip()
-    data = json.loads(text)
-    if not isinstance(data, dict) or not isinstance(data.get("tables"), list):
+    if not text:
+        raise ValueError("LLM returned empty content")
+    # Prefer fenced ```json ... ``` blocks
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    # If still wrapped in prose, take outermost JSON value
+    if not text.startswith("{") and not text.startswith("["):
+        start_obj, start_arr = text.find("{"), text.find("[")
+        candidates = [i for i in (start_obj, start_arr) if i >= 0]
+        if candidates:
+            start = min(candidates)
+            end_char = "}" if text[start] == "{" else "]"
+            end = text.rfind(end_char)
+            if end > start:
+                text = text[start : end + 1]
+    return text
+
+
+def _parse_llm_json(raw: str) -> Dict[str, Any]:
+    text = _extract_json_object(raw)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        preview = (raw or "").strip().replace("\n", " ")[:240]
+        raise ValueError(
+            f"LLM JSON parse failed: {exc}. preview={preview!r}"
+        ) from exc
+    # Some models return a bare list of table objects
+    if isinstance(data, list):
+        data = {"tables": data}
+    if not isinstance(data, dict):
+        raise ValueError("LLM response is not a JSON object")
+    tables = data.get("tables")
+    if tables is None and "table" in data:
+        tables = [data]
+        data = {"tables": tables}
+    if not isinstance(tables, list):
         raise ValueError("LLM response missing 'tables' list")
     return data
 
@@ -185,24 +218,75 @@ def request_suggestions(
 ) -> EnhancementSuggestions:
     """调用 LLM 生成语义增强建议。失败时降级为空建议，不阻断主流程。"""
     if not tables:
-        return EnhancementSuggestions(error="no tables")
+        return EnhancementSuggestions(error="no tables: 无可用表结构，请先在数据源加载表")
+    if client is None:
+        return EnhancementSuggestions(error="LLM client is None")
+    if not (model or "").strip():
+        return EnhancementSuggestions(error="模型名称为空，请在侧边栏填写模型名称")
     try:
-        schema_text = _schema_text_from_tables(dict(list(tables.items())[:MAX_TABLES_PER_REQUEST]))
+        schema_text = _schema_text_from_tables(
+            dict(list(tables.items())[:MAX_TABLES_PER_REQUEST])
+        )
+        if not schema_text.strip():
+            return EnhancementSuggestions(error="表结构文本为空，无法构造 prompt")
         prompt = _PROMPT_TEMPLATE.format(schema_text=schema_text)
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=max_tokens,
-            temperature=0.2,
-        )
-        raw = response.choices[0].message.content or ""
+        kwargs = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "你只输出合法 JSON 对象，不要 Markdown，不要解释。",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        }
+        # Optional JSON mode — skip silently when the provider rejects it
+        response = None
+        last_exc: Optional[Exception] = None
+        for use_json_mode in (True, False):
+            call_kwargs = dict(kwargs)
+            if use_json_mode:
+                call_kwargs["response_format"] = {"type": "json_object"}
+            try:
+                response = client.chat.completions.create(**call_kwargs)
+                break
+            except Exception as exc:  # provider may not support response_format
+                last_exc = exc
+                msg = str(exc).lower()
+                if use_json_mode and (
+                    "response_format" in msg
+                    or "json_object" in msg
+                    or "invalid" in msg
+                    or "unknown" in msg
+                    or "400" in msg
+                ):
+                    continue
+                raise
+        if response is None:
+            raise last_exc or RuntimeError("LLM call failed")
+        message = response.choices[0].message
+        raw = (getattr(message, "content", None) or "") or ""
+        # Some compatible APIs put text under model_extra / reasoning fields
+        if not raw.strip():
+            extra = getattr(message, "model_extra", None) or {}
+            if isinstance(extra, dict):
+                for key in ("reasoning_content", "text", "output"):
+                    if extra.get(key):
+                        raw = str(extra[key])
+                        break
         data = _parse_llm_json(raw)
-        return EnhancementSuggestions(
-            tables=_coerce_suggestions(data),
-            model=model,
-        )
+        coerced = _coerce_suggestions(data)
+        if not coerced:
+            preview = raw.strip().replace("\n", " ")[:200]
+            return EnhancementSuggestions(
+                model=model,
+                error=f"LLM 返回了 JSON 但无有效 tables 条目。preview={preview!r}",
+            )
+        return EnhancementSuggestions(tables=coerced, model=model)
     except Exception as exc:
-        return EnhancementSuggestions(model=model, error=str(exc))
+        return EnhancementSuggestions(model=model, error=f"{type(exc).__name__}: {exc}")
 
 
 def apply_suggestions(
