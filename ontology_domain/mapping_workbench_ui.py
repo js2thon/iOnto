@@ -62,8 +62,28 @@ def _initialize_schema(legacy_ontology: Any, raw_data: Dict[str, Any], repositor
     return current
 
 
+
+def _render_tbox_source_badge() -> None:
+    """Show which TBox the mapping workbench will bind to."""
+    status = st.session_state.get("v5_tbox_status") or {}
+    schema = st.session_state.get("v5_autogen_schema")
+    if status.get("ok") is False:
+        st.warning(
+            "最近一次 TBox 生成失败"
+            + (f"：{status.get('error')}" if status.get("error") else "")
+            + "。以下可能使用仓库中的旧 Schema。"
+        )
+        return
+    if schema is not None:
+        src = status.get("source") or schema.metadata.get("tbox_source") or "autogen"
+        st.caption(f"TBox 绑定 · 来源={src} · v{schema.version}")
+    elif status:
+        st.caption(f"TBox 状态 · 来源={status.get('source') or '—'}")
+
+
 def render_mapping_workbench() -> None:
     st.subheader("映射工作台")
+    _render_tbox_source_badge()
 
     legacy_ontology = st.session_state.get("ontology_v2")
     raw_data = st.session_state.get("raw_data_v2") or {}

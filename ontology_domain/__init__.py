@@ -30,7 +30,10 @@ from .schema_autogen import (
     build_schema_from_metadata, source_metadata_to_autogen_tables,
     autogen_tables_from_table_metas, legacy_ontology_id,
 )
-from .tbox_pipeline import TBoxPipelineResult, run_tbox_pipeline, normalize_tables
+from .tbox_pipeline import (
+    TBoxPipelineResult, run_tbox_pipeline, normalize_tables,
+    overlay_modeling_relationships, apply_ontology_identity_overrides,
+)
 
 # Optional RDF / SHACL surface — resolved on first attribute access.
 _RDF_EXPORTS = {
@@ -62,6 +65,7 @@ __all__ = [
     "build_schema_from_metadata", "source_metadata_to_autogen_tables",
     "autogen_tables_from_table_metas", "legacy_ontology_id",
     "TBoxPipelineResult", "run_tbox_pipeline", "normalize_tables",
+    "overlay_modeling_relationships", "apply_ontology_identity_overrides",
 ]
 
 
