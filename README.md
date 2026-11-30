@@ -202,3 +202,39 @@ V5.1 SQLite repository 的 API 和发布门禁见 [V5 Domain Model 文档](docs/
 - 主键推断遇到分数相近的候选时不再静默选择；关联表识别要求更强的复合主键/FK 证据，降低真实业务对象被误删为中间表的风险。
 - 元数据编辑会保留 SQL 类型，并同步更新被重命名字段的 FK target_column 与复合主键定义。
 - 回归测试：`python -m unittest discover -s tests -p test_source_metadata_quality.py -v`。
+
+
+### V5.4 第二阶段：业务对象自动发现（候选层）
+
+在规范化的 `AutogenTable` 上增加业务对象发现层：
+- 支持显式 `business_object_key` / `business_object_name`，相同业务键的数据表形成一个待审核业务对象候选，并保留来源系统、源表、字段与身份键证据。
+- 字段按规范化名称聚合为属性候选，记录每个源字段的来源、类型和描述；不丢失字段级 lineage。
+- 基于业务对象名称、表名和身份字段重叠生成跨表/跨源融合建议；启发式建议一律 `pending_review`，不会自动合并。
+- FK 约束生成关系候选，保留约束名/规则和置信度。
+- Pipeline 返回 `business_object_discovery` 结果，并将发现摘要写入 Schema metadata。
+
+重要边界：本阶段只生成候选与证据，不直接合并既有 TBox ObjectType，不自动改变稳定 ID，也不创建/发布 Mapping Contract。显式业务键的分组仍须经过审核后才能进入 TBox 投影。测试：
+`python -m unittest discover -s tests -p test_business_object_discovery.py -v`。
+
+
+### V5.4 第二阶段补充：审核后投影到业务对象 TBox
+
+`run_tbox_pipeline` 增加可选参数 `approved_business_object_ids`。只有显式传入已审核通过的候选 ID，才会调用确定性投影器将多张源表投影为一个业务对象 ObjectType：
+- 聚合兼容属性，并保留 `source_fields` 字段级来源血缘。
+- 每个来源表保留独立 Identity，避免把不同系统的局部主键误当成全局统一身份。
+- 将既有关系端点重定向到合并后的 ObjectType；同一业务对象内部的 FK 不再伪装成自关联关系。
+- 属性类型冲突、源表/对象缺失，或已有 MappingContract / Constraint 引用将被替换的节点时，阻断该候选投影并返回原因。
+- 未传审核 ID 时保持原有表级 TBox 输出；启发式融合建议不会自动进入投影。
+
+示例：
+
+```python
+draft = run_tbox_pipeline(source_metadata=metadata)
+approved_id = draft.business_object_discovery["object_candidates"][0]["id"]
+result = run_tbox_pipeline(
+    source_metadata=metadata,
+    approved_business_object_ids=[approved_id],
+)
+```
+
+投影结果见 `result.business_object_projection`；上线前仍需执行完整 Release Gate 和数据映射模拟。

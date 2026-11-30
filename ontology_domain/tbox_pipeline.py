@@ -1,12 +1,12 @@
 """Unified Data-Source → TBox pipeline for iOnto.
 
 Orchestrates:
-  1. source_metadata extraction / load
-  2. source_metadata integrity validation + fingerprint (v5.4)
-  3. source_metadata → AutogenTable normalization
+  1. source_metadata extraction / load + integrity validation / fingerprint
+  2. source_metadata → AutogenTable normalization
+  3. business object discovery (candidates pending review)
   4. rule-based V5 OntologySchema generation
-  5. optional profile-aware LLM semantic enrichment (suggestions only)
-  6. optional apply of accepted suggestions
+  5. optional projection of approved business objects into TBox
+  6. optional profile-aware LLM semantic enrichment (suggestions only)
   7. schema validation
   8. optional SQLite persistence (versioned)
 
@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .models import OntologySchema
+from .business_object_discovery import discover_business_objects
+from .business_object_projection import project_approved_business_objects
 from .source_metadata import source_metadata_fingerprint, validate_source_metadata
 from .schema_autogen import (
     AutogenForeignKey,
@@ -48,6 +50,8 @@ class TBoxPipelineResult:
     source: str = ""  # source_metadata | profiling | modeling | mixed
     validation_report: Dict[str, Any] = field(default_factory=dict)
     source_fingerprint: str = ""
+    business_object_discovery: Dict[str, Any] = field(default_factory=dict)
+    business_object_projection: Dict[str, Any] = field(default_factory=dict)
 
 
 def normalize_tables(
@@ -67,12 +71,7 @@ def overlay_modeling_relationships(
     tables: Dict[str, AutogenTable],
     link_types: Dict[str, Any],
 ) -> Dict[str, AutogenTable]:
-    """Merge modeling-page relationships into AutogenTable FK lists.
-
-    ``link_types`` entries look like legacy Ontology.link_types values:
-    ``{source, target, source_property, target_property, ...}``.
-    Does not remove existing FKs; appends modeling edges when endpoints exist.
-    """
+    """Merge modeling-page relationships into AutogenTable FK lists."""
     if not tables or not link_types:
         return tables
     out = dict(tables)
@@ -91,8 +90,7 @@ def overlay_modeling_relationships(
             (fk.source_column, fk.target_table, fk.target_column)
             for fk in (out[source].foreign_keys or [])
         }
-        key = (sc, target, tc)
-        if key in existing:
+        if (sc, target, tc) in existing:
             continue
         fks = list(out[source].foreign_keys or [])
         fks.append(AutogenForeignKey(
@@ -160,17 +158,16 @@ def run_tbox_pipeline(
     repository: Any = None,
     persist: bool = False,
     source_label: str = "",
+    approved_business_object_ids: Optional[List[str]] = None,
 ) -> TBoxPipelineResult:
-    """Run the full Data-Source → TBox pipeline.
-
-    When ``source_metadata`` is provided it is validated first (v5.4 gate).
-    When ``persist`` is True and ``repository`` is provided, the schema is
-    saved with ``version = max(existing)+1``.
-    """
+    """Run the full Data-Source → TBox pipeline."""
     steps: List[str] = []
     warnings: List[str] = []
     validation_report: Dict[str, Any] = {"valid": True, "errors": [], "warnings": []}
     source_fingerprint = ""
+    business_object_discovery: Dict[str, Any] = {}
+    discovery_summary: Dict[str, Any] = {}
+    business_object_projection: Dict[str, Any] = {}
 
     source = source_label
     if not source:
@@ -202,6 +199,15 @@ def run_tbox_pipeline(
         raise ValueError("TBox pipeline requires source_metadata or autogen_tables")
     steps.append(f"normalize:{len(tables)}_tables")
 
+    business_object_discovery = discover_business_objects(tables)
+    discovery_summary = business_object_discovery.get("summary", {})
+    steps.append(
+        "business_object_discovery:"
+        f"objects={discovery_summary.get('object_candidate_count', 0)},"
+        f"merges={discovery_summary.get('merge_candidate_count', 0)},"
+        f"relations={discovery_summary.get('relation_candidate_count', 0)}"
+    )
+
     oid = ontology_id or legacy_ontology_id()
     next_version = version
     if persist and repository is not None:
@@ -223,9 +229,34 @@ def run_tbox_pipeline(
         fk_match_ratio_min=fk_match_ratio_min,
         detect_junction_tables=detect_junction_tables,
     )
+
+    projection_result = project_approved_business_objects(
+        schema,
+        tables,
+        business_object_discovery,
+        approved_candidate_ids=approved_business_object_ids,
+    )
+    schema = projection_result.schema
+    business_object_projection = projection_result.report
+    if business_object_projection.get("projected"):
+        steps.append(
+            "business_object_projection:projected="
+            f"{len(business_object_projection['projected'])}"
+        )
+    if business_object_projection.get("blocked"):
+        warnings.append(
+            "business_object_projection_blocked:"
+            + str(len(business_object_projection["blocked"]))
+        )
+    schema.metadata["business_object_projection"] = {
+        "status": business_object_projection.get("status"),
+        "projected_count": len(business_object_projection.get("projected") or []),
+        "blocked_count": len(business_object_projection.get("blocked") or []),
+    }
     schema.metadata["source_fingerprint"] = source_fingerprint or None
     schema.metadata["source_table_count"] = len(tables)
     schema.metadata["pipeline_version"] = "5.4"
+    schema.metadata["business_object_discovery"] = discovery_summary
     steps.append(
         f"rule_tbox:objects={len(schema.object_types)}"
         f",props={len(schema.properties)}"
@@ -276,4 +307,6 @@ def run_tbox_pipeline(
         source=source,
         validation_report=validation_report,
         source_fingerprint=source_fingerprint,
+        business_object_discovery=business_object_discovery,
+        business_object_projection=business_object_projection,
     )
