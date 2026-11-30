@@ -2,12 +2,13 @@
 
 Orchestrates:
   1. source_metadata extraction / load
-  2. source_metadata → AutogenTable normalization
-  3. rule-based V5 OntologySchema generation
-  4. optional profile-aware LLM semantic enrichment (suggestions only)
-  5. optional apply of accepted suggestions
-  6. schema validation
-  7. optional SQLite persistence (versioned)
+  2. source_metadata integrity validation + fingerprint (v5.4)
+  3. source_metadata → AutogenTable normalization
+  4. rule-based V5 OntologySchema generation
+  5. optional profile-aware LLM semantic enrichment (suggestions only)
+  6. optional apply of accepted suggestions
+  7. schema validation
+  8. optional SQLite persistence (versioned)
 
 UI and Streamlit pages should call run_tbox_pipeline() instead of
 wiring these steps ad hoc.
@@ -18,12 +19,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .models import OntologySchema
+from .source_metadata import source_metadata_fingerprint, validate_source_metadata
 from .schema_autogen import (
     AutogenForeignKey,
     AutogenTable,
     DEFAULT_FK_MATCH_RATIO_MIN,
     build_schema_from_metadata,
     legacy_ontology_id,
+    pick_primary_key,
     source_metadata_to_autogen_tables,
 )
 from .semantic_enrichment import (
@@ -43,6 +46,8 @@ class TBoxPipelineResult:
     steps: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     source: str = ""  # source_metadata | profiling | modeling | mixed
+    validation_report: Dict[str, Any] = field(default_factory=dict)
+    source_fingerprint: str = ""
 
 
 def normalize_tables(
@@ -82,7 +87,6 @@ def overlay_modeling_relationships(
         tc = str(link_info.get("target_property") or "")
         if not sc:
             continue
-        # Avoid exact duplicate edges
         existing = {
             (fk.source_column, fk.target_table, fk.target_column)
             for fk in (out[source].foreign_keys or [])
@@ -99,7 +103,6 @@ def overlay_modeling_relationships(
             rule="modeling",
             match_ratio=1.0,
         ))
-        # dataclasses may be frozen? AutogenTable is not frozen — reassign
         t = out[source]
         out[source] = AutogenTable(
             table=t.table,
@@ -160,12 +163,14 @@ def run_tbox_pipeline(
 ) -> TBoxPipelineResult:
     """Run the full Data-Source → TBox pipeline.
 
+    When ``source_metadata`` is provided it is validated first (v5.4 gate).
     When ``persist`` is True and ``repository`` is provided, the schema is
-    saved with ``version = max(existing)+1`` (ignoring the ``version`` arg
-    for the persisted copy so releases are never overwritten).
+    saved with ``version = max(existing)+1``.
     """
     steps: List[str] = []
     warnings: List[str] = []
+    validation_report: Dict[str, Any] = {"valid": True, "errors": [], "warnings": []}
+    source_fingerprint = ""
 
     source = source_label
     if not source:
@@ -177,6 +182,17 @@ def run_tbox_pipeline(
             source = "profiling"
         else:
             source = "unknown"
+
+    if source_metadata:
+        validation_report = validate_source_metadata(source_metadata)
+        source_fingerprint = source_metadata_fingerprint(source_metadata)
+        warnings.extend(validation_report.get("warnings") or [])
+        if not validation_report.get("valid", False):
+            details = "; ".join((validation_report.get("errors") or [])[:10])
+            raise ValueError("Invalid source metadata: " + details)
+        steps.append("validate_source_metadata:ok")
+        if source_fingerprint:
+            steps.append("source_fingerprint:" + source_fingerprint[:12])
 
     tables = normalize_tables(
         source_metadata=source_metadata,
@@ -193,6 +209,13 @@ def run_tbox_pipeline(
         next_version = max([int(v["version"]) for v in versions] + [0]) + 1
         steps.append(f"persist_version:{next_version}")
 
+    for table_name, table in tables.items():
+        key_columns, _key_type = pick_primary_key(table)
+        if not key_columns:
+            warnings.append(
+                f"identity_unresolved:{table_name}: review candidate key before release"
+            )
+
     schema = build_schema_from_metadata(
         tables,
         ontology_id=oid,
@@ -200,6 +223,9 @@ def run_tbox_pipeline(
         fk_match_ratio_min=fk_match_ratio_min,
         detect_junction_tables=detect_junction_tables,
     )
+    schema.metadata["source_fingerprint"] = source_fingerprint or None
+    schema.metadata["source_table_count"] = len(tables)
+    schema.metadata["pipeline_version"] = "5.4"
     steps.append(
         f"rule_tbox:objects={len(schema.object_types)}"
         f",props={len(schema.properties)}"
@@ -225,6 +251,8 @@ def run_tbox_pipeline(
         steps.append("llm_enrichment:skipped")
 
     errors = schema.validate()
+    validation_report["schema_errors"] = errors
+    validation_report["valid"] = bool(validation_report.get("valid", True) and not errors)
     if errors:
         warnings.append("schema_validate:" + "; ".join(errors[:5]))
         steps.append("validate:failed")
@@ -246,4 +274,6 @@ def run_tbox_pipeline(
         steps=steps,
         warnings=warnings,
         source=source,
+        validation_report=validation_report,
+        source_fingerprint=source_fingerprint,
     )

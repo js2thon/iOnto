@@ -15,16 +15,18 @@
 
 
 
-## 数据源 → TBox 流水线（V5.2）
+## 数据源 → TBox 流水线（V5.4）
 
 统一入口：`ontology_domain.tbox_pipeline.run_tbox_pipeline`。
 
 ```text
 source_metadata（PG 注释/PK/FK + 文件画像）
+    → validate_source_metadata（结构 / PK / FK 门禁）
+    → source_metadata_fingerprint（结构指纹）
     → source_metadata_to_autogen_tables
     → build_schema_from_metadata（规则 TBox）
-         · 复合主键 / PK 打分
-         · 关联表（junction）→ N:M Relationship
+         · 复合主键 / PK 打分（候选歧义不自动猜测）
+         · 关联表（junction）→ N:M Relationship（更严格证据判断）
          · 细粒度类型映射（json/uuid/decimal/datetime）
     → semantic_enrichment（可选 LLM，含样本与统计画像）
     → apply_suggestions（人工确认后合入，支持 parent 层次）
@@ -47,10 +49,10 @@ schema = result.schema  # OntologySchema
 
 | 模块 | 职责 |
 |------|------|
-| `source_metadata` | 提取/编辑/持久化表结构与注释 |
+| `source_metadata` | 提取/编辑/持久化表结构与注释；SQL 类型、复合主键、FK 证据保留；元数据质量校验与结构指纹 |
 | `schema_autogen` | 规则生成 V5 Schema；元数据桥接 |
 | `semantic_enrichment` | 画像感知 LLM 建议；parent/枚举/标签 |
-| `tbox_pipeline` | 编排上述步骤的统一 API |
+| `tbox_pipeline` | 编排上述步骤的统一 API；结构性元数据错误阻断建模，缺少主键及未选中 FK 目标仅告警 |
 
 
 ## 智能问答架构
@@ -190,3 +192,13 @@ V5.1 SQLite repository 的 API 和发布门禁见 [V5 Domain Model 文档](docs/
 5. 正式执行结果、实例和字段/关系血缘写入 `ontology_workspace/v5_ontology.db`；满足门禁后可发布不可变版本。
 
 预览会在内存副本上临时放行草稿契约，不改变正式审核状态；正式执行只运行已批准且激活的契约。当前数据源仍由现有连接器加载到内存，尚未实现 CDC、增量刷新或大数据分块执行。
+
+
+### V5.4 数据源到 TBox 质量加固
+
+- 数据源元数据在生成 TBox 前执行确定性结构校验：列名重复、无效统计值、主键字段不存在、外键源字段/目标字段不匹配会阻断；未被本次选中的 FK 目标表只产生告警，不误阻断局部选表建模。
+- 元数据保留 SQL 原生类型、复合主键、主键来源、FK 约束名和匹配证据，避免从采集到 TBox 的信息丢失。
+- 结构指纹只覆盖数据源身份、字段结构、主键和外键，不纳入样本值与行数等易变统计，便于识别 Schema 变化。
+- 主键推断遇到分数相近的候选时不再静默选择；关联表识别要求更强的复合主键/FK 证据，降低真实业务对象被误删为中间表的风险。
+- 元数据编辑会保留 SQL 类型，并同步更新被重命名字段的 FK target_column 与复合主键定义。
+- 回归测试：`python -m unittest discover -s tests -p test_source_metadata_quality.py -v`。
